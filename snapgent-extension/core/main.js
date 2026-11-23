@@ -3087,7 +3087,7 @@
       }
 
       // 1. System-prompt bootstrap turn → animated while starting, gear when done.
-      if (txt.includes(ZS.SYS_MARKER)) {
+      if (ZS.isSysPromptText(txt)) {
         const phase = A.starting ? "run" : "sys";
         if (item.dataset.zs !== "sys" || item.dataset.zphase !== phase || chipGone) {
           this.chip(item, { label: "Starting Up", category: "tool", phase, cls: "sys", whole: true });
@@ -5505,6 +5505,7 @@
   function isZsSignalText(txt) {
     if (!txt) return false;
     if (txt.includes(ZS.SYS_MARKER)) return true;
+    if (typeof ZS.isSysPromptText === "function" && ZS.isSysPromptText(txt)) return true;
     // The injected result caption used to be matched only at a line start. But
     // ChatGPT's 2026-11 turn container glues the chip label into the SAME
     // textContent ("list_commands · resultOutput of 'list_commands': …"), so
@@ -5666,7 +5667,7 @@
         continue;
       }
       const txt = P.classifyText(item, ".zs-chip");
-      if (txt.includes(ZS.SYS_MARKER) ||
+      if (ZS.isSysPromptText(txt) ||
           (P.isUserItem(item) && ZSParse.isInjectedFeedback(txt))) {
         hideInjectedWhole(item);
       }
