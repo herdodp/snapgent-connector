@@ -497,6 +497,105 @@ async function main() {
     const overlayCss = readSource(__dirname + "/overlay.css");
     ok(/#zs-bar\s*\{[^}]*pointer-events:\s*auto\s*;/s.test(overlayCss),
       "#zs-bar explicitly sets pointer-events: auto in overlay.css", true);
+
+    // ── 8. Mixed prose + command reply must keep prose visible ─────────────
+    ok(/model-response\s*>\s*div:has\(message-content\.zs-cmd-mask-only\)/.test(overlayCss),
+      "overlay.css only hides Gemini message-content wrapper for zs-cmd-mask-only", true);
+
+    const domEl = (tag, cls, kids = []) => {
+      const e = {
+        nodeType: 1,
+        tagName: tag.toUpperCase(),
+        _cls: new Set(String(cls || "").split(/\s+/).filter(Boolean)),
+        childNodes: [],
+        children: [],
+        parentElement: null,
+        closest(sel) {
+          for (let cur = this; cur; cur = cur.parentElement) {
+            if (cur.matches(sel)) return cur;
+          }
+          return null;
+        },
+        matches(sel) {
+          return sel.split(",").map((s) => s.trim()).some((part) => {
+            if (part.startsWith(".")) return this._cls.has(part.slice(1));
+            return this.tagName === part.toUpperCase();
+          });
+        },
+        querySelector(sel) { return this.querySelectorAll(sel)[0] || null; },
+        querySelectorAll(sel) {
+          const out = [];
+          const walk = (n) => {
+            for (const c of n.children || []) {
+              if (c.matches(sel)) out.push(c);
+              walk(c);
+            }
+          };
+          walk(this);
+          return out;
+        },
+        get textContent() {
+          return this.childNodes.map((c) => c.nodeType === 3 ? c.nodeValue : c.textContent).join("");
+        },
+      };
+      e.classList = {
+        add: (...cs) => cs.forEach((c) => e._cls.add(c)),
+        remove: (...cs) => cs.forEach((c) => e._cls.delete(c)),
+        contains: (c) => e._cls.has(c),
+      };
+      for (const k of kids) {
+        if (typeof k === "string") {
+          e.childNodes.push({ nodeType: 3, nodeValue: k, parentElement: e });
+        } else {
+          k.parentElement = e;
+          e.childNodes.push(k);
+          e.children.push(k);
+        }
+      }
+      return e;
+    };
+
+    const makeReplyItem = (mcKids) => {
+      const mc = domEl("message-content", "", mcKids);
+      const item = domEl("model-response", "", [domEl("div", "", [mc])]);
+      return { item, mc };
+    };
+
+    // Case A: command-only <code-block> → gets both zs-cmd-mask and zs-cmd-mask-only
+    {
+      const cb = domEl("code-block", "", ['{"tool":"list_dir","args":{"path":"."}}']);
+      const { item, mc } = makeReplyItem([domEl("div", "markdown", [cb])]);
+      env.ZS.findToolBlockSpot(item);
+      ok(cb.classList.contains("zs-tool-hide"), "command-only code-block is hidden", true);
+      ok(mc.classList.contains("zs-cmd-mask"), "command-only mc gets zs-cmd-mask", true);
+      ok(mc.classList.contains("zs-cmd-mask-only"), "command-only mc gets zs-cmd-mask-only", true);
+    }
+
+    // Case B: prose / "Pilih A atau B?" + <code-block> command → keeps prose visible
+    {
+      const p = domEl("p", "", ["Pilih A atau B sebelum lanjut?"]);
+      const cb = domEl("code-block", "", ['{"tool":"read_file","args":{"path":"a.txt"}}']);
+      const md = domEl("div", "markdown", [p, cb]);
+      const { item, mc } = makeReplyItem([md]);
+      env.ZS.findToolBlockSpot(item);
+      ok(cb.classList.contains("zs-tool-hide"), "mixed reply hides only code-block", true);
+      ok(!p.classList.contains("zs-tool-hide"), "mixed reply prose paragraph stays visible", true);
+      ok(!md.classList.contains("zs-tool-hide"), "mixed reply .markdown stays visible", true);
+      ok(!mc.classList.contains("zs-cmd-mask-only"), "mixed reply does NOT get zs-cmd-mask-only", true);
+    }
+
+    // Case C: inline command <p> inside .markdown alongside prose <p> → .markdown is not hidden
+    {
+      const pText = domEl("p", "", ["Pilih A atau B?"]);
+      const pCmd = domEl("p", "", ['{"tool":"read_file","args":{"path":"a.txt"}}']);
+      const md = domEl("div", "markdown", [pText, pCmd]);
+      const { item, mc } = makeReplyItem([md]);
+      env.ZS.findToolBlockSpot(item);
+      ok(pCmd.classList.contains("zs-tool-hide"), "standalone inline command <p> is hidden", true);
+      ok(!pText.classList.contains("zs-tool-hide"), "prose <p> beside inline command stays visible", true);
+      ok(!md.classList.contains("zs-tool-hide"), ".markdown wrapper is never hidden as a whole", true);
+      ok(!mc.classList.contains("zs-cmd-mask-only"), "inline mixed reply does NOT get zs-cmd-mask-only", true);
+    }
   }
 
   console.log(failures ? `\nFAILED (${failures})` : "\nall Gemini send checks passed");

@@ -1652,7 +1652,7 @@ html.zs-site-gemini model-response .zs-chip {
   max-width: min(100%, 620px) !important;
   margin: 6px var(--zs-gem-col-r, 0px) 0 var(--zs-gem-col-l, 0px) !important;
 }
-html.zs-site-gemini model-response > div:has(message-content.zs-cmd-mask) {
+html.zs-site-gemini model-response > div:has(message-content.zs-cmd-mask-only) {
   display: none !important;
 }
 

@@ -813,6 +813,7 @@ const ZSProvider = (() => {
     const replies = [...item.querySelectorAll(S.reply)].filter((m) => !m.closest(S.thinking));
     let hidAny = null;
     for (const mc of replies) {
+      let mcHid = false;
       // 1. Fenced code blocks carrying a command.
       mc.querySelectorAll(S.codeWrap).forEach((cb) => {
         if (cb.closest(".zs-chip")) return;
@@ -826,18 +827,33 @@ const ZSProvider = (() => {
           // rule `message-content.zs-cmd-mask code-block` keeps every
           // recreated block hidden with zero flash.
           mc.classList.add("zs-cmd-mask");
+          mcHid = true;
           hidAny = hidAny || { parent: cb.parentElement, ref: cb };
         }
       });
-      // 2. Bare top-level blocks with an inline command (no code-block inside).
-      [...mc.children].forEach((el) => {
+      // 2. Bare leaf blocks with an inline command (no code-block inside).
+      // Check leaf blocks inside .markdown too (not the .markdown wrapper
+      // itself, which holds the whole reply!), and only hide blocks that are
+      // actually a standalone command so prose/questions ("Pilih A atau B")
+      // stay visible even when a command appears in the same reply.
+      const leafRoot = mc.querySelector(".markdown") || mc;
+      [...leafRoot.children].forEach((el) => {
         if (el.classList.contains("zs-chip") || el.querySelector(S.codeWrap)) return;
-        const t = el.textContent || "";
-        if (t.length < 600 && CMD_SHAPE.test(t)) {
+        if (el.querySelector("p, pre, blockquote, ul, ol")) return;
+        const t = (el.textContent || "").trim();
+        if (t.length < 600 && CMD_SHAPE.test(t) && /^(?:\{|###\s*(?:lua|mcp_tool)|```)/i.test(t)) {
           el.classList.add("zs-tool-hide");
+          mcHid = true;
           hidAny = hidAny || { parent: el.parentElement, ref: el };
         }
       });
+      // Hide the outer `div:has(message-content.zs-cmd-mask-only)` wrapper ONLY
+      // when the reply has no visible prose outside masked blocks. If prose or
+      // a question for the user is present, keep <message-content> visible so
+      // the user never sees a blank/hanging turn.
+      const rem = textWithout(mc, `${S.codeWrap}, .zs-tool-hide, .zs-chip`).trim();
+      if (mcHid && !rem) mc.classList.add("zs-cmd-mask-only");
+      else mc.classList.remove("zs-cmd-mask-only");
     }
     return hidAny;
   }

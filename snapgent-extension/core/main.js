@@ -2728,7 +2728,9 @@
     item.classList.remove("zs-hidden");
     item.querySelectorAll(".zs-hidden-part").forEach((e) => e.classList.remove("zs-hidden-part"));
     item.querySelectorAll(".zs-tool-hide").forEach((e) => e.classList.remove("zs-tool-hide"));
-    item.querySelectorAll(".zs-cmd-mask").forEach((e) => e.classList.remove("zs-cmd-mask"));
+    item.querySelectorAll(".zs-cmd-mask, .zs-cmd-mask-only").forEach((e) => {
+      e.classList.remove("zs-cmd-mask", "zs-cmd-mask-only");
+    });
     delete item.dataset.zs;
     delete item.dataset.zsig;
     delete item.dataset.zphase;
