@@ -2,6 +2,29 @@
 
 All notable changes to snapgentV3 Free are documented here.
 
+## [V3.9.15] - 2026-11-30
+
+### Added
+- **Gemini periodic reminder.** Long Gemini sessions now get the snapgentV3 operating
+  instructions re-stated every 6 turns, the same cadence ChatGPT uses, so the model does not
+  drift back to plain text. The reminder is recognised by its own opening sentence, so it is
+  not re-attached to every tool result when Gemini strips the invisible markers on render.
+- **Native Gemini tool-call guard.** When Gemini writes a call in its own `tool_code` /
+  `default_api` syntax instead of a snapgentV3 command, the chip is labelled "wrong format"
+  and Gemini is asked to retry with the `{"command": "name", "params": {...}}` envelope.
+  Prose that merely mentions those names is ignored.
+- **Gemini reminder tests.** `test-gemini-reminder.js` covers the reminder cadence, the
+  native-call guard and a 14-turn simulation with stripped markers.
+
+### Fixed
+- **ChatGPT with a translated interface.** The Snapgent bar and the send and stop controls
+  are now found without relying on English labels, so they appear on accounts set to other
+  languages (reported on an Indonesian account).
+
+### Changed
+- Extension, Python bridge and Snapgent App status version bumped to **3.9.15**.
+- The project page now describes the Snapgent bar features.
+
 ## [V3.9.14] - 2026-11-22
 
 ### Added
