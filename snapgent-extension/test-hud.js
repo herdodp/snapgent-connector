@@ -79,5 +79,19 @@ ok("the placeholder comes back when the loop ends",
 ok("it also comes back while the cover is scroll-hidden",
   /if \(on && scrollSuppressed\(\)\) \{[\s\S]{0,60}cover\.style\.display = "none";[\s\S]{0,320}remove\("zs-cover-on"\)/.test(src));
 
+// ── 5. Manual reminder button when active and connected ────────────────────
+ok("active & connected bar exposes a manual Remind action",
+  /kind = "remind"/.test(src) &&
+  /A\.reminding \? "Reminding…" : "↻ Remind"/.test(src) &&
+  /else if \(kind === "remind"\) sendManualReminder\(\)/.test(src));
+ok("sendManualReminder injects RESEND_MARKER + systemPrompt and resets tally",
+  /async function sendManualReminder\(\)/.test(src) &&
+  /ZS\.RESEND_MARKER/.test(src) &&
+  /await submitAndGetBase\(reminderText\)/.test(src) &&
+  /resetSysCount\(\)/.test(src));
+ok("overlay.css styles the remind action in dark and light themes",
+  /#zs-action\[data-kind="remind"\]/.test(css) &&
+  /html\.zs-light #zs-action\[data-kind="remind"\]/.test(css));
+
 console.log(`\n${pass} passed, ${fail} failed`);
 process.exit(fail ? 1 : 0);

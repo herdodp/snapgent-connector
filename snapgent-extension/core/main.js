@@ -240,6 +240,7 @@
     lastGenAt: 0,
     started: false,
     starting: false,
+    reminding: false,
     // The conversation a bootstrap belongs to + a generation counter. If the user
     // navigates to another chat mid/post-bootstrap, syncSessionState bumps the
     // counter (invalidating the in-flight startSession) and clears `starting`, so
@@ -2682,6 +2683,59 @@
     }
   }
 
+  // Manual reminder button for when the model forgets Snapgent is active/connected
+  // (e.g. after long-context summarization or a page reload).
+  async function sendManualReminder() {
+    if (!A.started || A.running || A.starting || A.reminding) return;
+    if (!A.bridge || !A.bridge.connected) {
+      ui.toast("Bridge is not connected.");
+      return;
+    }
+    A.reminding = true;
+    A.userStopped = false;
+    A.stop = false;
+    ui.updateStartGate();
+    P.setInputLock(true);
+    ui.inputCover(true);
+    try {
+      await ensureTools(true);
+      const selectedTools = activeTools();
+      if (!selectedTools.length) {
+        ui.toast(`${ui.getTargetName()} tools unavailable.`);
+        return;
+      }
+      const modeState = await P.ensureComposerReady("startup");
+      if (!modeState.ready) {
+        ui.toast(`${P.displayName} composer not ready.`);
+        return;
+      }
+      const prompt = systemPrompt();
+      const targetName = ui.getTargetName ? ui.getTargetName() : (selectedTargetId || "MCP");
+      const reminderText =
+        ZS.RESEND_MARKER + "\n" +
+        `(System note from snapgentV3 - manual REMINDER triggered by the user. ` +
+        `The snapgentV3 extension IS active and connected in this page right now ` +
+        `(target: ${targetName}, ${selectedTools.length} tools available). ` +
+        `Do NOT claim you are disconnected or lack tool access. ` +
+        `Follow the operating instructions below and use the exact command format to continue.)\n` +
+        prompt;
+      await submitAndGetBase(reminderText);
+      resetSysCount();
+      A.sysResendAt = Date.now();
+      diag("sys.resend", { via: "manual", chars: reminderText.length });
+      decorate.sweep();
+      ui.toast("Reminder sent.");
+    } catch (e) {
+      ui.toast(`Reminder failed: ${String((e && e.message) || e)}`);
+    } finally {
+      A.reminding = false;
+      if (!A.starting && !A.running) ui.inputCover(false);
+      P.setInputLock(false);
+      ui.updateStartGate();
+      decorate.sweep();
+    }
+  }
+
   // ════════════════════════════════════════════════════════════════════════
   //  SVG ICON SET  (stroke = currentColor, inherits the chip's theme colour)
   // ════════════════════════════════════════════════════════════════════════
@@ -3720,6 +3774,7 @@
     function onActionClick() {
       const kind = actionBtn.dataset.kind;
       if (kind === "start" || kind === "start-degraded") startSession();
+      else if (kind === "remind") sendManualReminder();
     }
 
     // ── Custom prompt (persisted) ───────────────────────────────────────────
@@ -4223,6 +4278,10 @@
         } else {
           toneClass = "active";
           msg = `<b>Active</b>${tools ? ` · ${tools} tools` : ""} · ${targetNameHtml()}`;
+          label = A.reminding ? "Reminding…" : "↻ Remind";
+          kind = "remind";
+          disabled = !!A.reminding;
+          actionBtn.title = "Send a manual reminder to the agent that Snapgent is active and connected";
         }
       } else if (A.started) {
         // Prefer the ADVERTISED list length (A.toolList - the AGGREGATE catalogue
@@ -4271,6 +4330,10 @@
           toneClass = "active";
           // The green "Agent active" text is the live status signal.
           msg = `<b>Active</b>${tools ? ` · ${tools} tools` : ""}`;
+          label = A.reminding ? "Reminding…" : "↻ Remind";
+          kind = "remind";
+          disabled = !!A.reminding;
+          actionBtn.title = "Send a manual reminder to the agent that Snapgent is active and connected";
         }
       } else if (P.isFreshChat() || P.chatIsEmpty()) {
         // Treat ANY empty chat (no turns yet) as the standby/start case - not just

@@ -247,6 +247,11 @@ html.zs-light #zs-bar-hide:hover { background: rgba(0, 0, 0, 0.07); }
   box-shadow: 0 2px 12px rgba(217, 119, 6, 0.45);
 }
 #zs-action[data-kind="start-degraded"]:hover { filter: brightness(1.08); }
+#zs-action[data-kind="remind"] {
+  background: rgba(16, 185, 129, 0.14); color: #6ee7b7;
+  border-color: rgba(16, 185, 129, 0.35);
+}
+#zs-action[data-kind="remind"]:hover { background: rgba(16, 185, 129, 0.24); }
 #zs-action:disabled {
   background: rgba(255, 255, 255, 0.08); color: rgba(255, 255, 255, 0.45);
   border-color: rgba(255, 255, 255, 0.10); box-shadow: none; cursor: not-allowed;
@@ -1374,6 +1379,11 @@ html.zs-light .zs-target-wrap {
   border-color: rgba(180, 130, 10, 0.55);
 }
 html.zs-light #zs-switch:hover { background: rgba(0, 0, 0, 0.09); color: #1f2430; }
+html.zs-light #zs-action[data-kind="remind"] {
+  background: rgba(5, 150, 105, 0.10); color: #059669;
+  border-color: rgba(5, 150, 105, 0.30);
+}
+html.zs-light #zs-action[data-kind="remind"]:hover { background: rgba(5, 150, 105, 0.18); }
 html.zs-light #zs-action:disabled {
   background: rgba(0, 0, 0, 0.05); color: rgba(0, 0, 0, 0.35); border-color: rgba(0, 0, 0, 0.08);
 }
