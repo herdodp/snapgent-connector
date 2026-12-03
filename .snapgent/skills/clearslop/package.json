@@ -1,0 +1,17 @@
+{
+  "name": "clearslop",
+  "version": "0.3.0",
+  "description": "Deterministic AI-slop scanner for UI, copy, code, accessibility, responsive layout, and page performance. Slop score, audit, baseline, and ratchet for CI.",
+  "license": "MIT",
+  "private": true,
+  "bin": {
+    "clearslop": "scanner/clearslop.js"
+  },
+  "scripts": {
+    "test": "node --test test/clearslop.test.js",
+    "scan": "node scanner/clearslop.js scan ."
+  },
+  "engines": {
+    "node": ">=18"
+  }
+}
