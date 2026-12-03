@@ -1515,7 +1515,7 @@ const ZSProvider = (() => {
   // producing a new picture instead of doing the Roblox work the image was
   // meant to illustrate. Its native image tool also runs in the sandbox that
   // cannot touch the user's project, so a generated image is a dead end here.
-  const PROMPT_EXTRA = `- WHEN THE USER SENDS AN IMAGE: by default it is REFERENCE MATERIAL for the work they want done in their project - a screenshot of a bug, a mockup of the UI they want, a photo of the thing to build, a picture of what is wrong in Studio. Look at it, use it to understand what they want, and then do that work with the snapgentV3 commands. Do NOT generate a new image from it, and do NOT treat it as an image-editing request. Only generate an image when the user EXPLICITLY asks you to create, generate, draw or edit one ("make me an image of...", "generate a texture", "edit this picture"). If what they want from the image is genuinely unclear, ask them in one short sentence rather than guessing - and never guess "they want a picture".`;
+  const PROMPT_EXTRA = `- When the user sends an image: by default it is reference material for the work they want done in their project - a screenshot of a bug, a mockup of the UI they want, a photo of the thing to build, a picture of what is wrong in Studio. Look at it, use it to understand what they want, and then do that work with the JSON commands. Do NOT generate a new image from it, and do NOT treat it as an image-editing request. Only generate an image when the user explicitly asks you to create, generate, draw or edit one ("make me an image of...", "generate a texture", "edit this picture"). If what they want from the image is genuinely unclear, ask them in one short sentence rather than guessing - and never guess "they want a picture".`;
 
   // ── User-send interception ────────────────────────────────────────────────
   function installSendHooks(handlers) {
@@ -1737,7 +1737,7 @@ const ZSProvider = (() => {
     // extension executes this" part, then refuses to call commands at all. No
     // other provider has shown this, so no other provider sets these - they
     // stay on the single bootstrap prompt.
-    resendSystemEvery: 6,   // user turns between re-statements
+    resendSystemEvery: 20,  // user turns between re-statements (raised to save tokens)
     // Ceiling for "result + system-prompt rider". Measured against the real cap
     // (SEND_HARD_CAP) rather than our 120k perf cap: the rider is added AFTER
     // truncateForSend, so budgeting at 120k would needlessly defer the rider for
