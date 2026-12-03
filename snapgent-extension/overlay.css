@@ -94,18 +94,6 @@ html.zs-light #zs-bar.zs-bar-anchored {
 #zs-bar.zs-prov-gemini #zs-action,
 #zs-bar.zs-prov-gemini #zs-state b { font-weight: 500; }
 
-/* Gemini mounts the bar inside its composer wrapper, which can set
-   pointer-events:none (only the input box re-enables it). Without this the bar
-   inherits that and its buttons (Start, target, switch) cannot be clicked. */
-#zs-bar.zs-prov-gemini,
-#zs-bar.zs-prov-gemini * {
-  pointer-events: auto;
-}
-#zs-bar.zs-prov-gemini.zs-bar-inline {
-  position: relative;
-  z-index: 5;
-}
-
 /* ChatGPT's composer surface is a CSS grid. Its template was, until 2026-09:
      "header header header" / "leading primary trailing" / ". footer ."
    and is now the single-column
@@ -313,7 +301,6 @@ html.zs-light #zs-bar-hide:hover { background: rgba(0, 0, 0, 0.07); }
 /* MCP target dropdown: same shell as the Switch AI menu */
 #zs-target-menu {
   position: fixed; z-index: 2147483647;
-  pointer-events: auto;
   box-sizing: border-box;
   width: min(220px, calc(100vw - 16px)); min-width: 0; overflow-y: auto;
   padding: 0 0 6px;
@@ -1054,7 +1041,21 @@ html.zs-light.zs-site-chatgpt [class*="group/user-message"] [class*="bg-token"]:
 /* state themes (override category background, keep accent stripe) */
 .zs-chip.done   { --cat: #5cbf9a; }
 .zs-chip.err    { --cat: #ef6b6b; border-color: rgba(239, 68, 68, 0.38); color: #f0b8b8; }
-.zs-chip.result { --cat: #eab308; color: #ece6cf; }
+/* An injected result is the OUTPUT of the call card directly above it, never a
+   second execution of the same tool - the old wording (bold tool name again)
+   is what made the column read as "the tool ran twice" (reported 2026-12). So
+   it sits indented under its call, one step smaller and dimmer, with a quieter
+   border: the pair scans as called → produced. ChatGPT re-themes this chip as
+   its right-aligned user bubble further down, and its more specific selectors
+   win over everything here. */
+.zs-chip.result {
+  --cat: #eab308;
+  color: #ece6cf;
+  margin-left: 18px;
+  font-size: 12.5px;
+  opacity: 0.88;
+  border-color: rgba(234, 179, 8, 0.2);
+}
 .zs-chip.sys    { --cat: #eab308; color: #ece6cf; }
 /* Orphaned command we won't execute (e.g. reload left it un-run): neutral grey,
    never a green ✓ that would imply the tool succeeded. */
@@ -1501,3 +1502,16 @@ html.zs-site-chatgpt[data-theme="dark"] .zs-chip:not(.result).err .zs-chip-ic,
 html.zs-site-chatgpt.dark .zs-chip:not(.result).err .zs-chip-ic { color: #ef6b6b; }
 html.zs-site-chatgpt[data-theme="dark"] .zs-chip:not(.result).err,
 html.zs-site-chatgpt.dark .zs-chip:not(.result).err { border-color: rgba(239, 68, 68, 0.45); }
+
+
+/* Gemini: align model-response chips with Gemini's centered 760px text column */
+html.zs-site-gemini model-response > .zs-chip,
+html.zs-site-gemini .model-response-text > .zs-chip {
+  margin-left: max(0px, calc(50% - 335px)) !important;
+}
+
+/* DeepSeek: remove user-bubble left padding/margin when collapsed to a chip */
+html.zs-site-deepseek .zs-hidden:has(.zs-chip) {
+  padding-left: 0 !important;
+  margin-left: 0 !important;
+}

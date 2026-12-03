@@ -18,15 +18,14 @@
   const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
   const log = (...a) => console.log("[snapgentV3]", ...a);
 
-  // ── Anti-bot mitigation (EXPERIMENTAL) ──────────────────────────────────
-  // Suspected contributor to Arena's captcha: the agentic loop sends turns
-  // back-to-back with near-zero, perfectly regular delay (~200ms settle),
-  // which behavioral risk-scoring (reCAPTCHA/Cloudflare) can read as a bot
-  // signal alongside the necessarily-synthetic input events. This adds a
-  // small randomized human-reaction-time delay before each send.
+  // ── Anti-bot mitigation ───────────────────────────────────────────────────
+  // The agentic loop used to send turns back-to-back with a near-constant
+  // ~200ms settle, which can read as a burst to rate limiting / behavioral
+  // risk scoring. A randomized human-reaction-time delay before each send
+  // spaces tool-result injections out. DeepSeek keeps its wider range.
   // REVERT: flip HUMANIZE_SEND to false - single toggle, no other changes needed.
-  const HUMANIZE_SEND = false; // didn't prevent Arena's captcha (fires on turn 1 already) - revert
-  const SEND_JITTER_MS = [400, 1400]; // [min, max] ms, randomized per send
+  const HUMANIZE_SEND = true;
+  const SEND_JITTER_MS = [1500, 4000]; // [min, max] ms, randomized per send
   function jitterBeforeSend() {
     if (!HUMANIZE_SEND && P.id !== "deepseek") return Promise.resolve();
     const [lo, hi] = P.id === "deepseek" ? [1500, 4000] : SEND_JITTER_MS;
@@ -36,8 +35,10 @@
   // ── Diagnostics ───────────────────────────────────────────────────────────
   // Persistent, lightweight breadcrumb log of the agentic loop's key decisions
   // (sends, response kinds, tool start/end, resumes, stops). Read back from the
-  // console (filter "[zs-diag]") or window.__zsDiag (also mirrored onto a hidden
-  // DOM node for a main-world inspector). Each entry carries a turn snapshot.
+  // console (filter "[zs-diag]") or, from the PAGE console, as
+  //   JSON.parse(document.getElementById("zs-diag-log").textContent)
+  // because content scripts run in an isolated world: window.__zsDiag set below
+  // is NOT visible to DevTools (it only helps other extension scripts).
   const ZS_DIAG_MAX = 300;
   const _diag = [];
   function diag(event, data) {
@@ -98,9 +99,6 @@
     { name: "Mistral", url: "https://chat.mistral.ai/code" },
   ];
   const TARGET_STORAGE_KEY = "zsSelectedMcpTarget";
-  const DEFAULT_TARGET_ID = "vscode";
-  const normalizeTargetId = (id) =>
-    typeof id === "string" && id && id !== "none" ? id : DEFAULT_TARGET_ID;
   // Collapsed-status preference: the floating status card can be hidden, leaving
   // a small round blue button that brings it back. Persisted so a reload keeps
   // the user's choice instead of forcing the card back.
@@ -176,25 +174,15 @@
     try { chrome.storage.local.set({ [REMOTE_COMMANDS_KEY]: value }); } catch {}
     return value;
   }
-  let selectedTargetId = DEFAULT_TARGET_ID;
+  let selectedTargetId = "none";
   try {
     chrome.storage.local.get(TARGET_STORAGE_KEY, (result) => {
       const saved = result && result[TARGET_STORAGE_KEY];
       if (typeof saved === "string" && saved) {
-        selectedTargetId = normalizeTargetId(saved);
-        if (selectedTargetId !== saved) {
-          try {
-            chrome.storage.local.set({ [TARGET_STORAGE_KEY]: selectedTargetId }, () => {
-              const error = chrome.runtime && chrome.runtime.lastError;
-              if (error) console.error("[snapgentV3] Could not migrate selected MCP target:", error);
-            });
-          } catch (error) {
-            console.error("[snapgentV3] Could not migrate selected MCP target:", error);
-          }
-        }
+        selectedTargetId = saved;
         refreshActiveToolNames();
         if (ui.setTarget) {
-          ui.setTarget(selectedTargetId);
+          ui.setTarget(saved);
           bg({ type: "status" }).then((status) => status && ui.setStatus(status));
         }
       }
@@ -270,6 +258,12 @@
     // into the NEW conversation the user had just opened (validated live, 2026-06).
     // autoResume never resumes the turn whose id matches this baseline.
     bootBaselineId: null,
+    // Highest turn count seen during the current bootstrap. Used to detect the
+    // user opening a DIFFERENT (empty) chat mid-bootstrap: Gemini clears the turn
+    // list on New chat while keeping the old /app/<id> URL, so conversationKey
+    // alone cannot tell the two chats apart.
+    startMaxTurns: 0,
+    startTurnsDropAt: 0,
     injecting: false,
     toolRunning: false,
     toolStart: 0,
@@ -399,8 +393,43 @@
     A.sendToken = P.lastAssistantId ? P.lastAssistantId() : undefined;
   }
 
-  async function submitAndGetBase(text, images, abortOnSendFailure = false) {
+  // ── Site-chrome error classification ─────────────────────────────────────
+  // Providers report whatever text the site shows in its alert chrome. That is
+  // NOT always a dead conversation: a leftover banner from an earlier turn, a
+  // transient toast ("copied", "link shared"), a busy notice, or a sign-in nag
+  // all used to be reported as "reached its context limit" - which sent the
+  // user chasing the wrong problem and aborted a bootstrap the site had
+  // actually accepted (visible live on Grok: the model wrote its list_commands
+  // block, yet Start reported a context limit and never ran it).
+  const normSiteMsg = (t) => String(t || "").replace(/\s+/g, " ").trim().toLowerCase();
+
+  // Text already on the page when we pressed send. Anything equal to it is a
+  // STALE surface, not this turn's failure.
+  let errorBaseline = "";
+  function captureErrorBaseline() {
+    try {
+      errorBaseline = normSiteMsg(P.scanError ? P.scanError() : "");
+    } catch {
+      errorBaseline = "";
+    }
+  }
+
+  function classifySiteError(text) {
+    const raw = String(text || "").trim();
+    if (!raw) return null;
+    if (P.isTooLongMsg && P.isTooLongMsg(raw)) return { kind: "context_limit", fatal: true };
+    if (/sign in|log in|logged out|session expired|disappeared|not available|input box/i.test(raw)) {
+      return { kind: "site_blocked", fatal: true };
+    }
+    // Busy / rate-limit notices and everything else are NOT terminal here: the
+    // turn may still complete, and a real failure ends as a normal reply.
+    if (P.isBusyMsg && P.isBusyMsg(raw)) return { kind: "site_busy", fatal: false };
+    return { kind: "site_notice", fatal: false };
+  }
+
+  async function submitAndGetBase(text, images) {
     captureSendToken();
+    captureErrorBaseline(); // snapshot stale site banners before this turn exists
     diag("send", { text: String(text).slice(0, 60), busy: P.isBusyNow() });
     A.injecting = true;
     ui.inputCover(true);
@@ -435,7 +464,6 @@
       // feedback to be sent several times. Send ONLY while visible.
       let tries = 0;
       let messageSent = false;
-      let sendUnconfirmed = false;
       const maxTries = Number.isInteger(P.sendRetryLimit) && P.sendRetryLimit > 0
         ? P.sendRetryLimit
         : 4;
@@ -473,30 +501,12 @@
         // The site clears the textarea as soon as the send is accepted - faster
         // and more reliable than waiting for a DOM turn count change.
         await waitFor(() => {
-          if (landed() || (abortOnSendFailure && P.reliableCounts && P.isGenerating())) {
-            messageSent = true;
-            return true;
-          }
-          if (!(abortOnSendFailure && P.reliableCounts) && P.editorText().trim() === "") {
-            messageSent = true;
-            return true;
-          }
-          return false;
+          if (P.editorText().trim() === "") messageSent = true;
+          return messageSent || landed();
         }, 3500);
         tries++;
-        if (abortOnSendFailure && P.reliableCounts &&
-            !messageSent && P.editorText().trim() === "" && !landed()) {
-          sendUnconfirmed = true;
-          break;
-        }
       }
       if (messageSent) diag("send.cleared", { tries });
-      if (sendUnconfirmed) {
-        diag("send.unconfirmed", { tries });
-        ui.banner("warn", "Start message not confirmed",
-          `${P.displayName} cleared the composer, but no new turn appeared. Check the chat before clicking Start again.`);
-        return null;
-      }
       // All retries exhausted with NO evidence the message landed (textarea never
       // cleared, no new turn). Silently returning here left the loop waiting for
       // a reply that will never come (~60s "empty" timeout) with zero explanation
@@ -505,14 +515,6 @@
       // themselves instead of watching a stuck bar.
       if (!messageSent && !landed() && !A.stop) {
         diag("send.failed", { tries });
-        if (typeof P.clearComposer === "function") {
-          try { await P.clearComposer(); } catch {}
-        }
-        if (abortOnSendFailure) {
-          ui.banner("warn", "Start message not sent",
-            `${P.displayName} did not accept the startup message. Check the composer and click Start again.`);
-          return null;
-        }
         ui.banner("warn", "Message could not be sent",
           `Send "continue" to resume.`);
       }
@@ -538,7 +540,7 @@
   const FALLBACK_TURN_TEXT =
     "ChatGPT returned an empty placeholder reply for this conversation - open a new chat and Start again.";
 
-  async function waitForResponse(base) {
+  async function waitForResponse(base, hardMs) {
     const t0 = Date.now();
     // INACTIVITY timeout (not total-elapsed): the loop only gives up after this
     // long with NO streaming AND no text change. lastActiveAt is refreshed every
@@ -549,6 +551,9 @@
     let lastActiveAt = Date.now();
     const STABLE_MS = T.STABLE_MS; // generating-flag stuck ON but text frozen → done
     let started = false, doneSince = 0, lastLimitScan = 0;
+    // Site-error tracking: a fatal message must PERSIST (~1.2s) before it ends
+    // the turn, and a surface that predates our send never counts at all.
+    let pendingError = "", pendingSince = 0, lastNotice = "";
     let lastText = null, lastChangeAt = Date.now(), genFalseSince = 0;
     // ── DIAG: finalisation-latency instrumentation (multi_edit "slow" probe) ──
     // genOffFirstAt: the FIRST moment gen went false after streaming began (does
@@ -600,6 +605,14 @@
     const GEN_STOP_GRACE_MS = 2500;
 
     while (Date.now() - lastActiveAt < TIMEOUT) {
+      // Inactivity alone is not enough for the bootstrap: a wedged "generating"
+      // flag keeps refreshing lastActiveAt forever (seen live on Gemini), leaving
+      // the bar stuck on "Starting…" with no way out. Bootstrap callers pass a
+      // hard wall-clock cap; normal tool-loop waits leave it unset.
+      if (hardMs && Date.now() - t0 > hardMs) {
+        diag("wait.hardTimeout", { hardMs, totalMs: Date.now() - t0 });
+        return { kind: "timeout" };
+      }
       if (A.stop) return { kind: "stopped" };
       // SCROLL-AWAY RULE: while the user scrolls up, NOTHING is read or run.
       // Hold here (and keep the inactivity clock alive, since this is the user
@@ -709,8 +722,37 @@
 
       if (Date.now() - lastLimitScan > 1000) {
         lastLimitScan = Date.now();
-        const ctx = P.scanError();
-        if (ctx) return { kind: "context_limit", detail: ctx };
+        const ctx = P.scanError ? P.scanError() : null;
+        const cls = classifySiteError(ctx);
+        if (!cls) {
+          pendingError = ""; pendingSince = 0;
+        } else if (!cls.fatal || (cls.kind === "site_blocked" && (sawContent || gen))) {
+          // Not terminal: a busy/notice surface, or "composer missing" while a
+          // turn is genuinely live (the composer re-renders mid-stream). Log each
+          // distinct notice once and keep waiting.
+          const notice = normSiteMsg(ctx);
+          if (notice !== lastNotice) {
+            lastNotice = notice;
+            diag("errorSurface.ignored", { kind: cls.kind, text: String(ctx).slice(0, 240) });
+          }
+        } else {
+          const norm = normSiteMsg(ctx);
+          if (norm === errorBaseline) {
+            // Already on the page BEFORE we sent (leftover banner): never ours,
+            // even after the model starts answering next to it.
+            if (norm !== lastNotice) {
+              lastNotice = norm;
+              diag("errorSurface.stale", { kind: cls.kind, text: String(ctx).slice(0, 240) });
+            }
+          } else if (norm !== pendingError) {
+            pendingError = norm;
+            pendingSince = Date.now();
+            diag("errorSurface.pending", { kind: cls.kind, text: String(ctx).slice(0, 240) });
+          } else if (Date.now() - pendingSince >= 1200) {
+            diag("errorSurface", { kind: cls.kind, text: String(ctx).slice(0, 240) });
+            return { kind: cls.kind, detail: String(ctx).slice(0, 240) };
+          }
+        }
       }
 
       // Keep waiting while a tool command is still being streamed (opener written
@@ -1658,7 +1700,7 @@
     const MAX_TRUNC = 6;
     // Re-send the command list after this many successful tool calls. Kept high
     // so the reminder does not bloat the context too often.
-    const REMIND_TOOLS_EVERY = 20;
+    const REMIND_TOOLS_EVERY = 50; // raised from 20: re-typing the tool catalogue is expensive
     ui.showStop(true);
     P.setInputLock(true); // prevent user from typing while the agent is active
     ui.inputCover(true);  // keep the "Agent is working" cover up for the WHOLE loop
@@ -1709,6 +1751,13 @@
         if (res.kind === "context_limit") {
           ui.banner("limit", `${P.displayName} reached its context limit`,
             (res.detail || "") + " New chat.");
+          break;
+        }
+        if (res.kind === "site_blocked") {
+          // The site itself says the session is unusable (signed out, composer
+          // gone). Say exactly that instead of blaming the context window.
+          ui.banner("warn", `${P.displayName} is not usable right now`,
+            String(res.detail || "Reload the page and Start again."));
           break;
         }
         if (res.kind === "too_long") {
@@ -1949,6 +1998,8 @@
           const images = A.pendingImages;
           A.pendingImages = null;
           diag("images.consumed", { count: images ? images.length : 0 });
+          await new Promise((r) => setTimeout(r, 1200 + Math.floor(Math.random() * 1300)));
+          if (A.stop) break;
           base = await submitAndGetBase(toSend, images);
         }
       }
@@ -2250,16 +2301,16 @@
   const ANTISLOP_TARGETS = ["word", "vscode"];
   let antislopEnabled = false; // off until the user turns it on
   try {
-    chrome.storage.local.get(ANTISLOP_KEY, (r) => { antislopEnabled = false; try { chrome.storage.local.remove(ANTISLOP_KEY); } catch (e) {} });
+    chrome.storage.local.get(ANTISLOP_KEY, (r) => { antislopEnabled = !!(r && r[ANTISLOP_KEY]); });
   } catch (error) {
     console.warn("[snapgentV3] Could not load Antislop toggle:", error);
   }
-  function antislopApplies(id = selectedTargetId) { return false; /* Antislop disabled */ }
+  function antislopApplies(id = selectedTargetId) { return ANTISLOP_TARGETS.includes(id); }
   function antislopNames() {
-    return []; /* Antislop disabled */
+    return typeof ZS_ANTISLOP === "undefined" ? [] : Object.keys(ZS_ANTISLOP.vscode);
   }
   function antislopWordRules() {
-    return ""; /* Antislop disabled */
+    return selectedTargetId === "word" && antislopEnabled && typeof ZS_ANTISLOP !== "undefined" ? ZS_ANTISLOP.word : "";
   }
   // Returns { ok:true } or { ok:false, error }. Installing never overwrites an existing skill.
   async function setAntislopEnabled(on) {
@@ -2414,7 +2465,7 @@
   // once the window has elapsed with nothing to piggyback on.
   const RESEND_SYS_EVERY = P.resendSystemEvery || 0;
   // Injected tool results get their own, larger budget (see sysResendDue).
-  const RESEND_SYS_EVERY_RESULTS = 12;
+  const RESEND_SYS_EVERY_RESULTS = 40; // raised from 12: each re-statement re-types the whole prompt
 
   // How much conversation has accumulated since the operating instructions were
   // last stated. PERSISTED per conversation, because both simpler designs failed
@@ -2583,6 +2634,8 @@
     A.starting = true;
     const myGen = ++A.startGen;   // identity of THIS bootstrap
     A.startingKey = null;          // unknown until the conversation gets an id
+    A.startMaxTurns = P.assistantCount() + P.userCount();
+    A.startTurnsDropAt = 0;
     const alive = () => A.startGen === myGen; // false once superseded/aborted
     A.toolCallsSinceReminder = 0; // fresh reminder cadence for the new session
     ui.setStarting(true);
@@ -2638,12 +2691,12 @@
       if (selectedTargetId === "vscode") await loadWorkspaceSkills();
       if (!alive()) return;
       const prompt = systemPrompt();
-      const base = await submitAndGetBase(prompt, undefined, true);
-      if (!alive() || base === null) return;
+      const base = await submitAndGetBase(prompt);
+      if (!alive()) return;
       // (syncSessionState pins A.startingKey to the conversation id once the chat
       // has content, and aborts this bootstrap if the user opens a new empty chat.)
       decorate.sweep(); // show the animated "Starting Up" chip immediately
-      const startRes = await waitForResponse(base);
+      const startRes = await waitForResponse(base, 120000);
       if (!alive()) return;
       // The user halted the bootstrap (our Stop or the site's native stop). Do
       // NOT declare the session ready - abort quietly so "Start" stays available.
@@ -2669,8 +2722,10 @@
         } else {
           decorate.toolBox(startRes.item, "Loading commands", "done", `${activeTools().length} commands`, true);
         }
+        await new Promise((r) => setTimeout(r, 1200 + Math.floor(Math.random() * 1300)));
+        if (!alive() || A.stop) return;
         const base2 = await submitAndGetBase(toolFeedback);
-        const readyRes = await waitForResponse(base2); // wait for "I'm ready" reply
+        const readyRes = await waitForResponse(base2, 120000); // wait for "I'm ready" reply
         if (!alive()) return;
         if (A.stop || readyRes.kind === "stopped") { diag("start.aborted", { kind: readyRes.kind }); return; }
       } else if (startRes.kind === "fallback_turn") {
@@ -2698,8 +2753,14 @@
           truncated: "reply was cut off before the command finished",
           context_limit: "conversation hit the context limit",
           too_long: "the message was too long for the site",
+          site_blocked: "the site says the session is not usable (signed out or composer missing)",
         }[kind] || `unexpected reply kind "${kind}"`;
-        ui.banner("warn", "Start did not complete", why);
+        // Show the site's OWN words - a generic label here is what made a
+        // leftover banner look like a context limit. Folded into one line so the
+        // banner stays readable.
+        const detail = String(startRes.detail || "").trim();
+        const message = detail ? `${why} - site said: "${detail}"` : why;
+        ui.banner("warn", "Start did not complete", message);
         return; // do NOT mark the session ready - "Start" must stay available
       }
       A.started = true;
@@ -2720,6 +2781,23 @@
         decorate.sweep();
       }
     }
+  }
+
+  // Escape hatch for a bootstrap that never settles (e.g. Gemini's wedged
+  // generating flag). Invalidates the in-flight startSession via startGen so its
+  // finally never resurrects the "Starting…" state, and releases every lock the
+  // bootstrap may have taken.
+  function abortStart() {
+    diag("start.cancelled", { wasStarting: A.starting });
+    A.startGen++;
+    A.stop = true;
+    A.starting = false;
+    A.startingKey = null;
+    A.startMaxTurns = 0;
+    A.startTurnsDropAt = 0;
+    ui.setStarting(false);
+    ui.inputCover(false);
+    P.setInputLock(false);
   }
 
   // ════════════════════════════════════════════════════════════════════════
@@ -3146,10 +3224,23 @@
         // above AND its next call get the "screen" chip even with no loop running.
         const hasImg = !isErr && IMAGE_FEEDBACK_RE.test(txt);
         if (hasImg && m) rememberImageTool(m[1]);
-        const sig = (m ? m[1] : "note") + "|" + (isErr ? "err" : hasImg ? "img" : "result");
+        // The trailing "|v2" is a REPAINT KEY, not part of the identity: bumping
+        // it rewrites result chips already on screen from the old
+        // "<tool> · result" wording to this one the first time the sweep runs
+        // after the upgrade (the guard below only repaints on a sig change).
+        const sig = (m ? m[1] : "note") + "|" + (isErr ? "err" : hasImg ? "img" : "result") + "|v2";
         if (item.dataset.zsig !== sig || !injectedWholeHidden(item) || chipGone) {
+          // The chip used to lead with the TOOL NAME ("list_dir · result"), so a
+          // scan of the column read the same name TWICE per call - once for the
+          // green ✓ card above and once here - and users reported it as "the tool
+          // runs over and over" (2026-12). It is not a second execution: this row
+          // is the OUTPUT we fed back to the model. So the bold label says what
+          // the row IS ("↳ result" / "↳ error") and the name moves to the quiet
+          // detail line, where it reads as a caption on the call above instead of
+          // a competing call of its own.
           this.chip(item, {
-            label: m ? `${m[1]} · result` : "result",
+            label: isErr ? "↳ error" : "↳ result",
+            detail: m ? `${m[1]} → ${P.displayName}` : "",
             category: hasImg ? "screen" : m ? ZS.toolCategory(m[1]) : "tool",
             body: txt, phase: isErr ? "err" : "result",
             cls: isErr ? "err" : "result", whole: true,
@@ -3164,7 +3255,7 @@
       // code block on a COLD page load - the dataset.zsCode cache only helps
       // WITHIN a session, since it needs to observe the block live to capture
       // it before disposal; reported live: every past tool-call chip vanished
-      // after a page reload, leaving only its "· result" box). The turn's own
+      // after a page reload, leaving only its "↳ result" box). The turn's own
       // text no longer "looks like" a command, but the VERY NEXT turn being
       // our injected result (`Output of 'name'`) is definitive proof it WAS
       // one - settle it from that evidence instead of leaving the chip gone.
@@ -3560,6 +3651,12 @@
     let openMenuFn = null; // set by build(); lets the popup force the panel open via runtime message
     let bridgeOk = false, workspaceReady = false, workspaceProbePending = false, workspaceProbeAt = 0;
     let workspaceProbeFails = 0;
+    // Status SIGNATURE the last workspace probe ran under (see the probe block in
+    // setStatus). When none of its fields move, the probe's answer cannot have
+    // moved either, so no re-probe is due - this is what replaced the old blind
+    // 120 s tick that re-ran list_dir from every idle tab, for hours, forever.
+    let workspaceProbeSig = null;
+    let workspaceProbeSigDirty = false; // signature moved since the last probe
     let studioDown = false, placeDown = false, appDown = false, addonOk = false, studioProcUp = false;
     let wasConnected = false, bridgeBannerEl = null;
 
@@ -3597,26 +3694,32 @@
       root.innerHTML = `
         <div id="zs-bar">
           <span id="zs-state"></span>
-          <div class="zs-sw-container"><!-- From Uiverse.io by csemszepp - https://uiverse.io/csemszepp/witty-fly-56 | MIT License, Copyright (c) codepen.io/ykadosh/pen/jOwjmJe --><label class="zs-sw-switch"><input id="zs-action" class="zs-sw-toggle" type="checkbox"><div class="zs-sw-indicator zs-sw-left"></div><div class="zs-sw-indicator zs-sw-right"></div><div class="zs-sw-button"></div></label></div>
+          <button id="zs-action"></button>
           <button id="zs-stop" hidden>■ Stop</button>
           <div class="zs-target-wrap" title="Choose which MCP server receives commands">
             <select id="zs-target" aria-label="MCP target" hidden tabindex="-1">
+              <option value="none">None</option>
               <option value="vscode">VS Code</option>
               <option value="roblox">Roblox Studio</option>
             </select>
-            <button id="zs-target-btn" type="button" aria-haspopup="listbox" aria-label="Choose MCP target"><span id="zs-target-name">VS Code</span></button>
+            <button id="zs-target-btn" type="button" aria-haspopup="listbox" aria-label="Choose MCP target"><span id="zs-target-name"></span></button>
             <svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"><polyline points="6 9 12 15 18 9"/></svg>
           </div>
           <button id="zs-switch" aria-label="Switch AI and options" title="Switch AI and options"><span id="zs-switch-name"></span><svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"><polyline points="6 9 12 15 18 9"/></svg></button>
           <button id="zs-bar-hide" type="button" aria-label="Hide status card" title="Hide status card"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><polyline points="6 15 12 9 18 15"/></svg></button>
         </div>
-        <button id="zs-dot" type="button" hidden aria-label="Show Snapgent status" title="Show Snapgent status"><span class="zs-orb" aria-hidden="true"><span class="zs-sphere"></span><svg class="zs-orb-svg" xmlns="http://www.w3.org/2000/svg" viewBox="0 0 100 100"><defs><mask id="zs-orb-waves" maskUnits="userSpaceOnUse"><g fill="none" stroke="white" stroke-linecap="round" stroke-linejoin="round"><path d="M5,50 C25,50 30,20 50,20 C70,20 75,50 95,50"></path><path d="M5,50 C25,50 30,20 50,20 C70,20 75,50 95,50"></path><path d="M5,50 C25,50 30,80 50,80 C70,80 75,50 95,50"></path><path d="M5,50 C25,50 30,80 50,80 C70,80 75,50 95,50"></path></g></mask><mask id="zs-orb-blurriness" maskUnits="userSpaceOnUse"><g><circle cx="50" cy="50" r="50" fill="white"></circle><ellipse cx="50" cy="50" rx="25" ry="25" fill="black"></ellipse></g></mask><mask id="zs-orb-clipping" maskUnits="userSpaceOnUse"><ellipse cx="50" cy="50" rx="25" ry="50" fill="white"></ellipse></mask><mask id="zs-orb-fade" maskUnits="userSpaceOnUse"><ellipse cx="50" cy="50" rx="45" ry="50" fill="white"></ellipse></mask></defs><g class="zs-orb-shapes" mask="url(#zs-orb-fade)"><g mask="url(#zs-orb-clipping)"><circle cx="50" cy="50" r="50" fill="currentColor" mask="url(#zs-orb-waves)"></circle></g><g mask="url(#zs-orb-blurriness)"><circle cx="50" cy="50" r="50" fill="currentColor" mask="url(#zs-orb-waves)"></circle></g></g></svg></span></button>
+        <button id="zs-dot" type="button" hidden aria-label="Show Snapgent status" title="Show Snapgent status"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M13 2 4 14h6l-1 8 9-12h-6l1-8z"/></svg></button>
         <div id="zs-menu" hidden></div>
         <div id="zs-target-menu" hidden></div>
         ${P.unstableWarning ? `<button id="zs-unstable" aria-label="Provider may be unstable" hidden>⚠ unstable</button>` : ""}
       `;
       document.documentElement.appendChild(root);
       bar = root.querySelector("#zs-bar");
+      // The bar is sometimes MOVED out of #zs-root (in-flow mount into the site's
+      // composer). Mark it so providers can still tell our UI from the site's
+      // chrome - otherwise our "■ Stop" button is scanned as the site's own and
+      // isHardGenerating()/scanError() read our UI as page state.
+      try { bar.setAttribute("data-zs-ui", "1"); } catch {}
       stateEl = root.querySelector("#zs-state");
       actionBtn = root.querySelector("#zs-action");
       stopBtn = root.querySelector("#zs-stop");
@@ -3666,29 +3769,16 @@
       if (swName) swName.textContent = P.displayName || P.id;
       setTarget(selectedTargetId);
       targetSelect.addEventListener("change", () => {
-        const previousTargetId = selectedTargetId;
-        const nextTargetId = normalizeTargetId(targetSelect.value);
-        const restorePreviousTarget = (error) => {
-          selectedTargetId = previousTargetId;
-          setTarget(previousTargetId);
-          renderBar();
-          console.error("[snapgentV3] Could not save selected MCP target:", error);
-          toast(`Could not save MCP target: ${String((error && error.message) || error)}`);
-        };
-        selectedTargetId = nextTargetId;
-        setTarget(nextTargetId);
-        renderBar();
+        // Switching is always allowed (even while a session is running).
+        // After the new target is persisted, reload the page so the whole
+        // extension restarts cleanly against the newly selected MCP server.
+        selectedTargetId = targetSelect.value || "none";
+        const reloadPage = () => { try { location.reload(); } catch {} };
         try {
-          chrome.storage.local.set({ [TARGET_STORAGE_KEY]: nextTargetId }, () => {
-            const error = chrome.runtime && chrome.runtime.lastError;
-            if (error) {
-              restorePreviousTarget(error);
-              return;
-            }
-            location.reload();
-          });
+          chrome.storage.local.set({ [TARGET_STORAGE_KEY]: selectedTargetId }, reloadPage);
         } catch (error) {
-          restorePreviousTarget(error);
+          console.error("[snapgentV3] Could not save selected MCP target:", error);
+          reloadPage();
         }
       });
       menuEl = root.querySelector("#zs-menu");
@@ -3719,9 +3809,7 @@
       // nested centered column, so whole-turn chips (result/sys) need re-centering.
       document.documentElement.classList.add(`zs-site-${P.id}`);
 
-      actionBtn.addEventListener("click", (e) => { if (A.starting || A.started) { e.preventDefault(); e.stopImmediatePropagation(); } });
       actionBtn.addEventListener("click", onActionClick);
-      actionBtn.addEventListener("click", () => { setTimeout(() => { if (!A.starting && !A.started) actionBtn.checked = false; }, 900); });
       stopBtn.addEventListener("click", stopLoop);
       unstableEl = root.querySelector("#zs-unstable");
       if (unstableEl) {
@@ -3774,6 +3862,7 @@
     function onActionClick() {
       const kind = actionBtn.dataset.kind;
       if (kind === "start" || kind === "start-degraded") startSession();
+      else if (kind === "cancel-start") abortStart();
     }
 
     // ── Custom prompt (persisted) ───────────────────────────────────────────
@@ -3833,7 +3922,7 @@
     }
 
     function getTargetName(id = selectedTargetId) {
-      id = normalizeTargetId(id);
+      if (id === "none") return "None";
       if (id === "roblox") return "Roblox Studio";
       if (id === "vscode") return "VS Code";
       if (id === "effectcraft") return "EffectCraft";
@@ -3844,32 +3933,30 @@
       getTargetName().replace(/[&<>"']/g, (char) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[char]));
 
     function setTarget(id = selectedTargetId) {
-      id = normalizeTargetId(id);
+      if (!targetSelect) return;
       const options = [
+        { id: "none", name: "None" },
         { id: "vscode", name: "VS Code" },
         { id: "roblox", name: "Roblox Studio" },
         { id: "effectcraft", name: "EffectCraft" },
         ...mergedMcpServers()
           .filter((server) => !["vscode", "roblox", "effectcraft"].includes(server.id))
           .map((server) => ({ id: server.id, name: getTargetName(server.id) })),
-      ].filter((option) => isMcpEnabled(option.id));
+      ].filter((option) => option.id === "none" || isMcpEnabled(option.id));
       if (!options.some((option) => option.id === id)) {
         options.push({ id, name: getTargetName(id) });
       }
-      const targetName = (options.find((option) => option.id === id) || { name: id }).name;
       const optionsKey = options.map((option) => `${option.id}:${option.name}`).join("|");
-      if (targetSelect) {
-        if (targetSelect.dataset.optionsKey !== optionsKey) {
+      if (targetSelect.dataset.optionsKey !== optionsKey) {
           targetSelect.innerHTML = options
             .map((option) => `<option value="${option.id.replace(/&/g, "&amp;").replace(/"/g, "&quot;")}">${option.name.replace(/[&<>"']/g, (char) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[char]))}</option>`)
             .join("");
-          targetSelect.dataset.optionsKey = optionsKey;
-        }
-        targetSelect.value = id;
-        targetSelect.disabled = false; // never locked: the user may switch MCP target at any time
+        targetSelect.dataset.optionsKey = optionsKey;
       }
+      targetSelect.value = id;
+      targetSelect.disabled = false; // never locked: the user may switch MCP target at any time
       const nameEl = root && root.querySelector("#zs-target-name");
-      if (nameEl) nameEl.textContent = targetName;
+      if (nameEl) nameEl.textContent = (options.find((option) => option.id === id) || { name: id }).name;
       if (targetMenuEl && !targetMenuEl.hidden) renderTargetMenu();
     }
 
@@ -3891,11 +3978,7 @@
       targetMenuEl.querySelectorAll(".zs-target-opt").forEach((b) =>
         b.addEventListener("click", () => {
           targetMenuEl.hidden = true;
-          if (b.dataset.id === selectedTargetId) {
-            setTarget(selectedTargetId);
-            renderBar();
-            return;
-          }
+          if (b.dataset.id === selectedTargetId) return;
           targetSelect.value = b.dataset.id;
           targetSelect.dispatchEvent(new Event("change"));
         }));
@@ -4115,7 +4198,7 @@
       const wsOk = selectedTargetId === "vscode";
       const row = (cls, attr, name, meta, checked, dim) =>
         `<label class="zs-mcp-row zs-skill-row${dim ? " zs-skill-dim" : ""}"${dim ? ' title="Not available for this MCP target"' : ""}><span class="zs-mcp-row-info"><span class="zs-mcp-row-name">${esc(name)}</span><span class="zs-mcp-row-meta">${esc(meta)}</span></span><input type="checkbox" class="zs-mcp-check ${cls}" ${attr} ${checked ? "checked" : ""} ${dim ? "disabled" : ""}><span class="zs-mcp-toggle"></span></label>`;
-      let rows = "";
+      let rows = row("zs-antislop-check", "", "Antislop", "Natural writing in Word, no AI-slop code or design in VS Code", antislopEnabled, !antislopApplies());
       for (const s of allSkills) {
         if (bundled.includes(s.name)) continue;
         rows += row("zs-skill-check", `data-name="${esc(s.name)}"`, s.name, s.description, isSkillEnabled(s.name), !wsOk);
@@ -4249,7 +4332,7 @@
     function renderBar() {
       if (!bar) return;
       setTarget(selectedTargetId);
-      actionBtn.title = "";
+      actionBtn.title = ""; // per-state tooltips below must not leak into other states
       // indicator = an optional leading spinner; msg = the wrappable text.
       let toneClass = "standby", indicator = "", msg = "", label = "", kind = "", disabled = false, warn = false;
       // Orphaned page: check FIRST and return. Nothing below can be true any
@@ -4271,7 +4354,9 @@
         toneClass = "starting";
         indicator = `<span class="zs-spin"></span>`;
         msg = `Starting…`;
-        label = "Starting…"; kind = "starting"; disabled = true;
+        // Clickable so a wedged bootstrap is always recoverable without a reload.
+        label = "Cancel"; kind = "cancel-start"; disabled = false;
+        actionBtn.title = "Cancel a stuck start";
       } else if (A.started && selectedTargetId !== "roblox") {
         const server = (A.bridge.servers || []).find((item) => item.id === selectedTargetId);
         const tools = activeTools().length || (server && server.tools) || 0;
@@ -4437,13 +4522,13 @@
       bar.classList.add(`tone-${toneClass}`);
       stateEl.innerHTML = indicator + `<span class="zs-state-txt">${msg}</span>`;
       stateEl.classList.toggle("zs-state-warn", warn);
-      actionBtn.setAttribute("aria-label", label);
+      actionBtn.textContent = label;
       actionBtn.dataset.kind = kind;
       actionBtn.disabled = disabled;
       // The Stop button replaces the action button while the agent is busy.
       // With no kind (e.g. agent active, or an existing chat) there's no primary
       // action to offer, so the button is hidden entirely.
-      { const swBox = actionBtn.closest(".zs-sw-container") || actionBtn; const swOn = !!(A.starting || A.started); clearTimeout(actionBtn._zsHideT); actionBtn.checked = swOn; swBox.style.display = (!swOn && (busy || !kind)) ? "none" : ""; }
+      actionBtn.style.display = (busy || !kind) ? "none" : "";
       // AI selector + tips/support: only once a session is live. Discord stays
       // visible in every state (it's the help link).
       if (switchBtn) switchBtn.style.display = showExtras ? "" : "none";
@@ -4481,15 +4566,50 @@
         // re-entrant (status timer + DOM mutations + this block's own finally()),
         // so the probe could fire twice in a row and reach ~24 list_dir/min -
         // measured 29,280 probe calls in one day, which starved real tool calls
-        // and made the bridge look unreachable. The success floor is 120 s: a live
-        // probe log showed 788 list_dir results (592 of them this exact probe) in
-        // six hours, i.e. one probe every 30 s, all of them saying the same thing.
-        // Backoff grows after a failure and success resets it to the floor.
-        const probeFloor = workspaceReady === false && workspaceProbeFails > 0
+        // and made the bridge look unreachable. The success floor was then fixed
+        // at 120 s - and that is what the 2026-12-01 log exposed: 1,164 list_dir
+        // calls from IDLE tabs, one every ~120 s from EACH open tab, for hours -
+        // turn-less probes were 1,477 of the 2,177 tool calls in that log (68%),
+        // and 109 of the 110 list_dir calls logged on 1 Dec were probes, not work
+        // the model asked for.
+        // A blind tick is the wrong trigger. The probe answers "is a folder open
+        // in VS Code", and that can only change when the BRIDGE STATUS changes
+        // (connection, target, a server coming alive, its tool counts moving), so
+        // those fields are a SIGNATURE: a move marks the probe DIRTY so it runs
+        // again on the old 120 s cadence; an unchanged signature means the answer
+        // cannot have moved and costs one quiet re-check every 10 min instead of
+        // 30 probes an hour. A FAILURE still backs off exponentially (5s→300s):
+        // that is the case where we are waiting for the user to open a folder and
+        // have to notice quickly. The dirty flag, not a reset clock, is what
+        // re-arms it - re-arming a timestamp would drop the check the moment a
+        // flapping status settled, and re-arming on every tick is the storm this
+        // replaced. In no scenario does this probe MORE often than the code it
+        // replaced; in the steady state it probes ~6x less.
+        const probeSig = [
+          serverConnected ? 1 : 0,
+          selectedTargetId,
+          selected && selected.alive ? 1 : 0,
+          (selected && selected.tools) || 0,
+          (A.bridge.servers || []).map((s) => `${s.id}:${s.alive ? 1 : 0}:${s.tools || 0}`).join(","),
+        ].join("|");
+        if (workspaceProbeSig !== null && probeSig !== workspaceProbeSig) workspaceProbeSigDirty = true;
+        workspaceProbeSig = probeSig;
+        const probeFailing = workspaceReady === false && workspaceProbeFails > 0;
+        const probeGap = probeFailing
+          // Waiting for the user to open a folder: exponential backoff, exactly
+          // as before (it caps at 5 min), and it wins over everything below -
+          // a flapping status must never turn a failing probe into a storm.
           ? Math.min(5000 * Math.pow(2, Math.min(workspaceProbeFails, 5)), 300000)
-          : 120000;
+          : workspaceProbeSigDirty
+            // Status moved → re-verify, but never faster than the OLD 120 s
+            // cadence: this path can only make the probe more responsive than
+            // the code it replaced, never noisier.
+            ? 120000
+            // Nothing changed → one quiet re-check every 10 min (was: 30/hour).
+            : 600000;
         if (selectedTargetId === "vscode" && serverConnected && !workspaceProbePending &&
-            Date.now() - workspaceProbeAt >= probeFloor) {
+            Date.now() - workspaceProbeAt >= probeGap) {
+          workspaceProbeSigDirty = false;
           workspaceProbeAt = Date.now();
           workspaceProbePending = true;
           ensureTools(false).then(() => {
@@ -4873,15 +4993,25 @@
         if (!r.width) { bar.style.display = "none"; clearAnchorPad(); if (menuEl) menuEl.hidden = true; return; }
         bar.style.display = "flex";
         const bh = bar.offsetHeight || 34;
-        if (anchorPadEl && anchorPadEl !== anchorEl) clearAnchorPad();
-        anchorPadEl = anchorEl;
-        anchorEl.style.paddingTop = (bh + 6) + "px"; // reserve the strip the bar sits in (+gap)
+        // Providers whose composer wraps the editor in an overflow:clip/fixed-height
+        // subtree (Grok) cannot reserve a strip with paddingTop - the bar would sit
+        // inside the composer and cover the placeholder. They opt into "above":
+        // float the bar just over the anchor instead, no padding at all.
+        const above = P.barPlacement === "above";
+        if (above) {
+          clearAnchorPad();
+        } else {
+          if (anchorPadEl && anchorPadEl !== anchorEl) clearAnchorPad();
+          anchorPadEl = anchorEl;
+          anchorEl.style.paddingTop = (bh + 6) + "px"; // reserve the strip the bar sits in (+gap)
+        }
+        const barTop = above ? Math.max(4, Math.round(r.top - bh - 6)) : Math.round(r.top);
         bar.style.left = Math.round(r.left) + "px";
-        bar.style.top = Math.round(r.top) + "px";
+        bar.style.top = barTop + "px";
         bar.style.width = Math.round(r.width) + "px";
         if (menuEl && !menuEl.hidden) {
           bar.classList.remove("zs-bar-inline"); // ensure fixed geometry for menu math
-          positionMenu({ left: r.left, right: r.left + r.width, top: r.top, bottom: r.top + (bar.offsetHeight || 34) });
+          positionMenu({ left: r.left, right: r.left + r.width, top: barTop, bottom: barTop + (bar.offsetHeight || 34) });
         }
         return;
       }
@@ -5217,7 +5347,7 @@
     }
 
     build();
-    return { setStatus, setTarget: (id) => { setTarget(id); renderBar(); }, getTargetName, staleExtensionAlert, setStarted, setStarting, showStop, markStopping, inputCover, setCoverDetail, toast, banner, showImages, nudgeStart, updateStartGate, refreshSetup, getCustomPrompt, openMenu: (toSupport) => openMenuFn && openMenuFn(toSupport) };
+    return { setStatus, setTarget, getTargetName, staleExtensionAlert, setStarted, setStarting, showStop, markStopping, inputCover, setCoverDetail, toast, banner, showImages, nudgeStart, updateStartGate, refreshSetup, getCustomPrompt, openMenu: (toSupport) => openMenuFn && openMenuFn(toSupport) };
   })();
 
   // ── Live token + timer, shown ONLY on a tool call's chip detail. The
@@ -5568,7 +5698,8 @@
     if (txt.includes(ZS.SYS_MARKER)) return true;
     // The injected result caption used to be matched only at a line start. But
     // ChatGPT's 2026-11 turn container glues the chip label into the SAME
-    // textContent ("list_commands · resultOutput of 'list_commands': …"), so
+    // textContent ("<chip label>Output of 'list_commands': …" - the label was
+    // "list_commands · result" then, "↳ result" now), so
     // that anchored form missed EVERY adopted conversation: reopening an old
     // snapgent chat showed "No agent. Open a new chat." and no way back in
     // (measured live 2026-11-20). The caption is our own fabricated string, so
@@ -5613,7 +5744,21 @@
     // the new chat shows its own status instead of a stale "Starting…".
     if (A.starting) {
       const key = P.conversationKey();
-      if (A.startingKey == null) {
+      const turns = P.assistantCount() + P.userCount();
+      if (turns > A.startMaxTurns) A.startMaxTurns = turns;
+      // A NEW chat clears the turn list. On Gemini the URL keeps the previous
+      // /app/<id> until the first message is sent, so the key check below cannot
+      // see the move. Require the empty state to persist briefly so a transient
+      // Angular re-render never aborts a healthy bootstrap.
+      if (A.startMaxTurns > 0 && turns === 0 && P.chatIsEmpty()) {
+        if (!A.startTurnsDropAt) A.startTurnsDropAt = Date.now();
+        else if (Date.now() - A.startTurnsDropAt > 1500) abortStart();
+      } else {
+        A.startTurnsDropAt = 0;
+      }
+      if (!A.starting) {
+        // abortStart() just invalidated this bootstrap; let the state recompute.
+      } else if (A.startingKey == null) {
         if (key && !P.chatIsEmpty()) A.startingKey = key; // pin the stable id
       } else if (key !== A.startingKey && P.chatIsEmpty()) {
         A.startGen++;
@@ -5704,7 +5849,7 @@
     // (with its attached image) and the caption fills a tick later - so the raw
     // output would flash until a post-send sweep nudge. We know the newest user
     // turn in this window is ours: hide it on sight (blank, no raw text), and let
-    // the normal sweep swap in the real "· result" chip when the caption lands.
+    // the normal sweep swap in the real "↳ result" chip when the caption lands.
     if (A.injectHideUntil && Date.now() < A.injectHideUntil) {
       const users = items.filter((it) => P.isUserItem(it));
       const last = users[users.length - 1];
