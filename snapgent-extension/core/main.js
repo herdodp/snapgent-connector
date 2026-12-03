@@ -98,6 +98,9 @@
     { name: "Mistral", url: "https://chat.mistral.ai/code" },
   ];
   const TARGET_STORAGE_KEY = "zsSelectedMcpTarget";
+  const DEFAULT_TARGET_ID = "vscode";
+  const normalizeTargetId = (id) =>
+    typeof id === "string" && id && id !== "none" ? id : DEFAULT_TARGET_ID;
   // Collapsed-status preference: the floating status card can be hidden, leaving
   // a small round blue button that brings it back. Persisted so a reload keeps
   // the user's choice instead of forcing the card back.
@@ -173,15 +176,25 @@
     try { chrome.storage.local.set({ [REMOTE_COMMANDS_KEY]: value }); } catch {}
     return value;
   }
-  let selectedTargetId = "none";
+  let selectedTargetId = DEFAULT_TARGET_ID;
   try {
     chrome.storage.local.get(TARGET_STORAGE_KEY, (result) => {
       const saved = result && result[TARGET_STORAGE_KEY];
       if (typeof saved === "string" && saved) {
-        selectedTargetId = saved;
+        selectedTargetId = normalizeTargetId(saved);
+        if (selectedTargetId !== saved) {
+          try {
+            chrome.storage.local.set({ [TARGET_STORAGE_KEY]: selectedTargetId }, () => {
+              const error = chrome.runtime && chrome.runtime.lastError;
+              if (error) console.error("[snapgentV3] Could not migrate selected MCP target:", error);
+            });
+          } catch (error) {
+            console.error("[snapgentV3] Could not migrate selected MCP target:", error);
+          }
+        }
         refreshActiveToolNames();
         if (ui.setTarget) {
-          ui.setTarget(saved);
+          ui.setTarget(selectedTargetId);
           bg({ type: "status" }).then((status) => status && ui.setStatus(status));
         }
       }
@@ -386,7 +399,7 @@
     A.sendToken = P.lastAssistantId ? P.lastAssistantId() : undefined;
   }
 
-  async function submitAndGetBase(text, images) {
+  async function submitAndGetBase(text, images, abortOnSendFailure = false) {
     captureSendToken();
     diag("send", { text: String(text).slice(0, 60), busy: P.isBusyNow() });
     A.injecting = true;
@@ -422,6 +435,7 @@
       // feedback to be sent several times. Send ONLY while visible.
       let tries = 0;
       let messageSent = false;
+      let sendUnconfirmed = false;
       const maxTries = Number.isInteger(P.sendRetryLimit) && P.sendRetryLimit > 0
         ? P.sendRetryLimit
         : 4;
@@ -459,12 +473,30 @@
         // The site clears the textarea as soon as the send is accepted - faster
         // and more reliable than waiting for a DOM turn count change.
         await waitFor(() => {
-          if (P.editorText().trim() === "") messageSent = true;
-          return messageSent || landed();
+          if (landed() || (abortOnSendFailure && P.reliableCounts && P.isGenerating())) {
+            messageSent = true;
+            return true;
+          }
+          if (!(abortOnSendFailure && P.reliableCounts) && P.editorText().trim() === "") {
+            messageSent = true;
+            return true;
+          }
+          return false;
         }, 3500);
         tries++;
+        if (abortOnSendFailure && P.reliableCounts &&
+            !messageSent && P.editorText().trim() === "" && !landed()) {
+          sendUnconfirmed = true;
+          break;
+        }
       }
       if (messageSent) diag("send.cleared", { tries });
+      if (sendUnconfirmed) {
+        diag("send.unconfirmed", { tries });
+        ui.banner("warn", "Start message not confirmed",
+          `${P.displayName} cleared the composer, but no new turn appeared. Check the chat before clicking Start again.`);
+        return null;
+      }
       // All retries exhausted with NO evidence the message landed (textarea never
       // cleared, no new turn). Silently returning here left the loop waiting for
       // a reply that will never come (~60s "empty" timeout) with zero explanation
@@ -473,6 +505,14 @@
       // themselves instead of watching a stuck bar.
       if (!messageSent && !landed() && !A.stop) {
         diag("send.failed", { tries });
+        if (typeof P.clearComposer === "function") {
+          try { await P.clearComposer(); } catch {}
+        }
+        if (abortOnSendFailure) {
+          ui.banner("warn", "Start message not sent",
+            `${P.displayName} did not accept the startup message. Check the composer and click Start again.`);
+          return null;
+        }
         ui.banner("warn", "Message could not be sent",
           `Send "continue" to resume.`);
       }
@@ -2210,16 +2250,16 @@
   const ANTISLOP_TARGETS = ["word", "vscode"];
   let antislopEnabled = false; // off until the user turns it on
   try {
-    chrome.storage.local.get(ANTISLOP_KEY, (r) => { antislopEnabled = !!(r && r[ANTISLOP_KEY]); });
+    chrome.storage.local.get(ANTISLOP_KEY, (r) => { antislopEnabled = false; try { chrome.storage.local.remove(ANTISLOP_KEY); } catch (e) {} });
   } catch (error) {
     console.warn("[snapgentV3] Could not load Antislop toggle:", error);
   }
-  function antislopApplies(id = selectedTargetId) { return ANTISLOP_TARGETS.includes(id); }
+  function antislopApplies(id = selectedTargetId) { return false; /* Antislop disabled */ }
   function antislopNames() {
-    return typeof ZS_ANTISLOP === "undefined" ? [] : Object.keys(ZS_ANTISLOP.vscode);
+    return []; /* Antislop disabled */
   }
   function antislopWordRules() {
-    return selectedTargetId === "word" && antislopEnabled && typeof ZS_ANTISLOP !== "undefined" ? ZS_ANTISLOP.word : "";
+    return ""; /* Antislop disabled */
   }
   // Returns { ok:true } or { ok:false, error }. Installing never overwrites an existing skill.
   async function setAntislopEnabled(on) {
@@ -2598,8 +2638,8 @@
       if (selectedTargetId === "vscode") await loadWorkspaceSkills();
       if (!alive()) return;
       const prompt = systemPrompt();
-      const base = await submitAndGetBase(prompt);
-      if (!alive()) return;
+      const base = await submitAndGetBase(prompt, undefined, true);
+      if (!alive() || base === null) return;
       // (syncSessionState pins A.startingKey to the conversation id once the chat
       // has content, and aborts this bootstrap if the user opens a new empty chat.)
       decorate.sweep(); // show the animated "Starting Up" chip immediately
@@ -3557,21 +3597,20 @@
       root.innerHTML = `
         <div id="zs-bar">
           <span id="zs-state"></span>
-          <button id="zs-action"></button>
+          <div class="zs-sw-container"><!-- From Uiverse.io by csemszepp - https://uiverse.io/csemszepp/witty-fly-56 | MIT License, Copyright (c) codepen.io/ykadosh/pen/jOwjmJe --><label class="zs-sw-switch"><input id="zs-action" class="zs-sw-toggle" type="checkbox"><div class="zs-sw-indicator zs-sw-left"></div><div class="zs-sw-indicator zs-sw-right"></div><div class="zs-sw-button"></div></label></div>
           <button id="zs-stop" hidden>■ Stop</button>
           <div class="zs-target-wrap" title="Choose which MCP server receives commands">
             <select id="zs-target" aria-label="MCP target" hidden tabindex="-1">
-              <option value="none">None</option>
               <option value="vscode">VS Code</option>
               <option value="roblox">Roblox Studio</option>
             </select>
-            <button id="zs-target-btn" type="button" aria-haspopup="listbox" aria-label="Choose MCP target"><span id="zs-target-name"></span></button>
+            <button id="zs-target-btn" type="button" aria-haspopup="listbox" aria-label="Choose MCP target"><span id="zs-target-name">VS Code</span></button>
             <svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"><polyline points="6 9 12 15 18 9"/></svg>
           </div>
           <button id="zs-switch" aria-label="Switch AI and options" title="Switch AI and options"><span id="zs-switch-name"></span><svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"><polyline points="6 9 12 15 18 9"/></svg></button>
           <button id="zs-bar-hide" type="button" aria-label="Hide status card" title="Hide status card"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><polyline points="6 15 12 9 18 15"/></svg></button>
         </div>
-        <button id="zs-dot" type="button" hidden aria-label="Show Snapgent status" title="Show Snapgent status"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M13 2 4 14h6l-1 8 9-12h-6l1-8z"/></svg></button>
+        <button id="zs-dot" type="button" hidden aria-label="Show Snapgent status" title="Show Snapgent status"><span class="zs-orb" aria-hidden="true"><span class="zs-sphere"></span><svg class="zs-orb-svg" xmlns="http://www.w3.org/2000/svg" viewBox="0 0 100 100"><defs><mask id="zs-orb-waves" maskUnits="userSpaceOnUse"><g fill="none" stroke="white" stroke-linecap="round" stroke-linejoin="round"><path d="M5,50 C25,50 30,20 50,20 C70,20 75,50 95,50"></path><path d="M5,50 C25,50 30,20 50,20 C70,20 75,50 95,50"></path><path d="M5,50 C25,50 30,80 50,80 C70,80 75,50 95,50"></path><path d="M5,50 C25,50 30,80 50,80 C70,80 75,50 95,50"></path></g></mask><mask id="zs-orb-blurriness" maskUnits="userSpaceOnUse"><g><circle cx="50" cy="50" r="50" fill="white"></circle><ellipse cx="50" cy="50" rx="25" ry="25" fill="black"></ellipse></g></mask><mask id="zs-orb-clipping" maskUnits="userSpaceOnUse"><ellipse cx="50" cy="50" rx="25" ry="50" fill="white"></ellipse></mask><mask id="zs-orb-fade" maskUnits="userSpaceOnUse"><ellipse cx="50" cy="50" rx="45" ry="50" fill="white"></ellipse></mask></defs><g class="zs-orb-shapes" mask="url(#zs-orb-fade)"><g mask="url(#zs-orb-clipping)"><circle cx="50" cy="50" r="50" fill="currentColor" mask="url(#zs-orb-waves)"></circle></g><g mask="url(#zs-orb-blurriness)"><circle cx="50" cy="50" r="50" fill="currentColor" mask="url(#zs-orb-waves)"></circle></g></g></svg></span></button>
         <div id="zs-menu" hidden></div>
         <div id="zs-target-menu" hidden></div>
         ${P.unstableWarning ? `<button id="zs-unstable" aria-label="Provider may be unstable" hidden>⚠ unstable</button>` : ""}
@@ -3627,16 +3666,29 @@
       if (swName) swName.textContent = P.displayName || P.id;
       setTarget(selectedTargetId);
       targetSelect.addEventListener("change", () => {
-        // Switching is always allowed (even while a session is running).
-        // After the new target is persisted, reload the page so the whole
-        // extension restarts cleanly against the newly selected MCP server.
-        selectedTargetId = targetSelect.value || "none";
-        const reloadPage = () => { try { location.reload(); } catch {} };
-        try {
-          chrome.storage.local.set({ [TARGET_STORAGE_KEY]: selectedTargetId }, reloadPage);
-        } catch (error) {
+        const previousTargetId = selectedTargetId;
+        const nextTargetId = normalizeTargetId(targetSelect.value);
+        const restorePreviousTarget = (error) => {
+          selectedTargetId = previousTargetId;
+          setTarget(previousTargetId);
+          renderBar();
           console.error("[snapgentV3] Could not save selected MCP target:", error);
-          reloadPage();
+          toast(`Could not save MCP target: ${String((error && error.message) || error)}`);
+        };
+        selectedTargetId = nextTargetId;
+        setTarget(nextTargetId);
+        renderBar();
+        try {
+          chrome.storage.local.set({ [TARGET_STORAGE_KEY]: nextTargetId }, () => {
+            const error = chrome.runtime && chrome.runtime.lastError;
+            if (error) {
+              restorePreviousTarget(error);
+              return;
+            }
+            location.reload();
+          });
+        } catch (error) {
+          restorePreviousTarget(error);
         }
       });
       menuEl = root.querySelector("#zs-menu");
@@ -3667,7 +3719,9 @@
       // nested centered column, so whole-turn chips (result/sys) need re-centering.
       document.documentElement.classList.add(`zs-site-${P.id}`);
 
+      actionBtn.addEventListener("click", (e) => { if (A.starting || A.started) { e.preventDefault(); e.stopImmediatePropagation(); } });
       actionBtn.addEventListener("click", onActionClick);
+      actionBtn.addEventListener("click", () => { setTimeout(() => { if (!A.starting && !A.started) actionBtn.checked = false; }, 900); });
       stopBtn.addEventListener("click", stopLoop);
       unstableEl = root.querySelector("#zs-unstable");
       if (unstableEl) {
@@ -3779,7 +3833,7 @@
     }
 
     function getTargetName(id = selectedTargetId) {
-      if (id === "none") return "None";
+      id = normalizeTargetId(id);
       if (id === "roblox") return "Roblox Studio";
       if (id === "vscode") return "VS Code";
       if (id === "effectcraft") return "EffectCraft";
@@ -3790,30 +3844,32 @@
       getTargetName().replace(/[&<>"']/g, (char) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[char]));
 
     function setTarget(id = selectedTargetId) {
-      if (!targetSelect) return;
+      id = normalizeTargetId(id);
       const options = [
-        { id: "none", name: "None" },
         { id: "vscode", name: "VS Code" },
         { id: "roblox", name: "Roblox Studio" },
         { id: "effectcraft", name: "EffectCraft" },
         ...mergedMcpServers()
           .filter((server) => !["vscode", "roblox", "effectcraft"].includes(server.id))
           .map((server) => ({ id: server.id, name: getTargetName(server.id) })),
-      ].filter((option) => option.id === "none" || isMcpEnabled(option.id));
+      ].filter((option) => isMcpEnabled(option.id));
       if (!options.some((option) => option.id === id)) {
         options.push({ id, name: getTargetName(id) });
       }
+      const targetName = (options.find((option) => option.id === id) || { name: id }).name;
       const optionsKey = options.map((option) => `${option.id}:${option.name}`).join("|");
-      if (targetSelect.dataset.optionsKey !== optionsKey) {
+      if (targetSelect) {
+        if (targetSelect.dataset.optionsKey !== optionsKey) {
           targetSelect.innerHTML = options
             .map((option) => `<option value="${option.id.replace(/&/g, "&amp;").replace(/"/g, "&quot;")}">${option.name.replace(/[&<>"']/g, (char) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[char]))}</option>`)
             .join("");
-        targetSelect.dataset.optionsKey = optionsKey;
+          targetSelect.dataset.optionsKey = optionsKey;
+        }
+        targetSelect.value = id;
+        targetSelect.disabled = false; // never locked: the user may switch MCP target at any time
       }
-      targetSelect.value = id;
-      targetSelect.disabled = false; // never locked: the user may switch MCP target at any time
       const nameEl = root && root.querySelector("#zs-target-name");
-      if (nameEl) nameEl.textContent = (options.find((option) => option.id === id) || { name: id }).name;
+      if (nameEl) nameEl.textContent = targetName;
       if (targetMenuEl && !targetMenuEl.hidden) renderTargetMenu();
     }
 
@@ -3835,7 +3891,11 @@
       targetMenuEl.querySelectorAll(".zs-target-opt").forEach((b) =>
         b.addEventListener("click", () => {
           targetMenuEl.hidden = true;
-          if (b.dataset.id === selectedTargetId) return;
+          if (b.dataset.id === selectedTargetId) {
+            setTarget(selectedTargetId);
+            renderBar();
+            return;
+          }
           targetSelect.value = b.dataset.id;
           targetSelect.dispatchEvent(new Event("change"));
         }));
@@ -4055,7 +4115,7 @@
       const wsOk = selectedTargetId === "vscode";
       const row = (cls, attr, name, meta, checked, dim) =>
         `<label class="zs-mcp-row zs-skill-row${dim ? " zs-skill-dim" : ""}"${dim ? ' title="Not available for this MCP target"' : ""}><span class="zs-mcp-row-info"><span class="zs-mcp-row-name">${esc(name)}</span><span class="zs-mcp-row-meta">${esc(meta)}</span></span><input type="checkbox" class="zs-mcp-check ${cls}" ${attr} ${checked ? "checked" : ""} ${dim ? "disabled" : ""}><span class="zs-mcp-toggle"></span></label>`;
-      let rows = row("zs-antislop-check", "", "Antislop", "Natural writing in Word, no AI-slop code or design in VS Code", antislopEnabled, !antislopApplies());
+      let rows = "";
       for (const s of allSkills) {
         if (bundled.includes(s.name)) continue;
         rows += row("zs-skill-check", `data-name="${esc(s.name)}"`, s.name, s.description, isSkillEnabled(s.name), !wsOk);
@@ -4189,6 +4249,7 @@
     function renderBar() {
       if (!bar) return;
       setTarget(selectedTargetId);
+      actionBtn.title = "";
       // indicator = an optional leading spinner; msg = the wrappable text.
       let toneClass = "standby", indicator = "", msg = "", label = "", kind = "", disabled = false, warn = false;
       // Orphaned page: check FIRST and return. Nothing below can be true any
@@ -4376,13 +4437,13 @@
       bar.classList.add(`tone-${toneClass}`);
       stateEl.innerHTML = indicator + `<span class="zs-state-txt">${msg}</span>`;
       stateEl.classList.toggle("zs-state-warn", warn);
-      actionBtn.textContent = label;
+      actionBtn.setAttribute("aria-label", label);
       actionBtn.dataset.kind = kind;
       actionBtn.disabled = disabled;
       // The Stop button replaces the action button while the agent is busy.
       // With no kind (e.g. agent active, or an existing chat) there's no primary
       // action to offer, so the button is hidden entirely.
-      actionBtn.style.display = (busy || !kind) ? "none" : "";
+      { const swBox = actionBtn.closest(".zs-sw-container") || actionBtn; const swOn = !!(A.starting || A.started); clearTimeout(actionBtn._zsHideT); actionBtn.checked = swOn; swBox.style.display = (!swOn && (busy || !kind)) ? "none" : ""; }
       // AI selector + tips/support: only once a session is live. Discord stays
       // visible in every state (it's the help link).
       if (switchBtn) switchBtn.style.display = showExtras ? "" : "none";
@@ -5156,7 +5217,7 @@
     }
 
     build();
-    return { setStatus, setTarget, getTargetName, staleExtensionAlert, setStarted, setStarting, showStop, markStopping, inputCover, setCoverDetail, toast, banner, showImages, nudgeStart, updateStartGate, refreshSetup, getCustomPrompt, openMenu: (toSupport) => openMenuFn && openMenuFn(toSupport) };
+    return { setStatus, setTarget: (id) => { setTarget(id); renderBar(); }, getTargetName, staleExtensionAlert, setStarted, setStarting, showStop, markStopping, inputCover, setCoverDetail, toast, banner, showImages, nudgeStart, updateStartGate, refreshSetup, getCustomPrompt, openMenu: (toSupport) => openMenuFn && openMenuFn(toSupport) };
   })();
 
   // ── Live token + timer, shown ONLY on a tool call's chip detail. The

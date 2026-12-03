@@ -5,17 +5,23 @@
   <meta name="viewport" content="width=device-width, initial-scale=1" />
   <style>
     :root {
-      --bg: #16161a;
-      --surface: #1e1e24;
-      --surface-2: #26262e;
-      --border: rgba(255, 255, 255, 0.08);
-      --text: #e8e8ec;
-      --muted: rgba(232, 232, 236, 0.6);
-      --accent: #7c8cff;
-      --ok: #3ddc97;
-      --warn: #ffb454;
-      --bad: #ff6b6b;
-      --radius: 10px;
+      --bg: #e0e5ec;
+      --surface: #e0e5ec;
+      --surface-2: #e0e5ec;
+      --border: rgba(163, 177, 198, 0.35);
+      --text: #2f3846;
+      --muted: #5b6678;
+      --accent: #4a5bd8;
+      --ok: #1fa971;
+      --warn: #d98a1f;
+      --bad: #d94848;
+      --radius: 16px;
+      --shadow-dark: #a3b1c6;
+      --shadow-light: #ffffff;
+      --raised: 7px 7px 14px var(--shadow-dark), -7px -7px 14px var(--shadow-light);
+      --raised-sm: 4px 4px 8px var(--shadow-dark), -4px -4px 8px var(--shadow-light);
+      --inset: inset 4px 4px 8px var(--shadow-dark), inset -4px -4px 8px var(--shadow-light);
+      --inset-sm: inset 2px 2px 4px var(--shadow-dark), inset -2px -2px 4px var(--shadow-light);
     }
 
     * { box-sizing: border-box; }
@@ -33,8 +39,8 @@
     .wrap {
       display: flex;
       flex-direction: column;
-      gap: 12px;
-      padding: clamp(12px, 4vw, 16px);
+      gap: 16px;
+      padding: clamp(14px, 4vw, 20px);
     }
 
     /* Header */
@@ -61,19 +67,19 @@
     .badge {
       font-size: 10px;
       font-weight: 600;
-      padding: 3px 8px;
+      padding: 4px 10px;
       border-radius: 999px;
       color: var(--accent);
-      background: rgba(124, 140, 255, 0.12);
-      border: 1px solid rgba(124, 140, 255, 0.3);
+      background: var(--bg);
+      box-shadow: var(--raised-sm);
     }
 
     /* Card */
     .card {
       background: var(--surface);
-      border: 1px solid var(--border);
       border-radius: var(--radius);
-      padding: 12px;
+      padding: 14px;
+      box-shadow: var(--raised);
     }
 
     .status {
@@ -83,17 +89,17 @@
     }
     .dot {
       flex: none;
-      width: 9px;
-      height: 9px;
-      margin-top: 4px;
+      width: 11px;
+      height: 11px;
+      margin-top: 3px;
       border-radius: 50%;
       background: var(--muted);
-      box-shadow: 0 0 0 3px rgba(255, 255, 255, 0.05);
+      box-shadow: var(--inset-sm);
       transition: background 0.2s, box-shadow 0.2s;
     }
-    .dot.ok   { background: var(--ok);   box-shadow: 0 0 0 3px rgba(61, 220, 151, 0.18); }
-    .dot.warn { background: var(--warn); box-shadow: 0 0 0 3px rgba(255, 180, 84, 0.18); }
-    .dot.bad  { background: var(--bad);  box-shadow: 0 0 0 3px rgba(255, 107, 107, 0.18); }
+    .dot.ok   { background: var(--ok);   box-shadow: 0 0 0 3px rgba(31, 169, 113, 0.18), var(--raised-sm); }
+    .dot.warn { background: var(--warn); box-shadow: 0 0 0 3px rgba(217, 138, 31, 0.18), var(--raised-sm); }
+    .dot.bad  { background: var(--bad);  box-shadow: 0 0 0 3px rgba(217, 72, 72, 0.18), var(--raised-sm); }
 
     .status-text { min-width: 0; flex: 1; }
     #state {
@@ -110,9 +116,11 @@
     }
 
     #servers {
-      margin-top: 10px;
-      padding-top: 10px;
-      border-top: 1px solid var(--border);
+      margin-top: 12px;
+      padding: 10px 12px;
+      border-radius: 12px;
+      background: var(--bg);
+      box-shadow: var(--inset);
       font-family: ui-monospace, "Cascadia Code", Consolas, monospace;
       font-size: 11px;
       line-height: 1.6;
@@ -126,27 +134,28 @@
     .actions {
       display: grid;
       grid-template-columns: 1fr 1fr;
-      gap: 8px;
+      gap: 14px;
     }
     .actions .full { grid-column: 1 / -1; }
 
     button {
       width: 100%;
-      min-height: 36px;
+      min-height: 38px;
       padding: 8px 10px;
-      border: 1px solid var(--border);
-      border-radius: 8px;
+      border: none;
+      border-radius: 12px;
       cursor: pointer;
       font: inherit;
       font-size: 12px;
       font-weight: 600;
       color: var(--text);
       background: var(--surface-2);
-      transition: background 0.15s, transform 0.05s, border-color 0.15s;
+      box-shadow: var(--raised-sm);
+      transition: box-shadow 0.15s, color 0.15s;
     }
-    button:hover { background: #30303a; border-color: rgba(255, 255, 255, 0.16); }
-    button:active { transform: translateY(1px); }
-    button:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+    button:hover { color: var(--accent); }
+    button:active { box-shadow: var(--inset-sm); }
+    button:focus-visible { outline: 2px solid var(--accent); outline-offset: 3px; }
 
     /* Footer */
     .hint {
@@ -157,10 +166,11 @@
       text-align: center;
     }
     code {
-      padding: 1px 5px;
-      border-radius: 4px;
+      padding: 1px 6px;
+      border-radius: 6px;
       font-size: 10.5px;
-      background: rgba(255, 255, 255, 0.08);
+      background: var(--bg);
+      box-shadow: var(--inset-sm);
     }
   </style>
 </head>

@@ -30,6 +30,8 @@ ok("cover has a transparent CSS surface",
 ok("cover is never repainted with a matched opaque colour",
   /cover\.style\.background = "transparent"/.test(src) &&
   !/cover\.style\.background = opaqueBg\(/.test(src));
+ok("Gemini target menu remains clickable outside the bar",
+  /#zs-target-menu \{[^}]*pointer-events:\s*auto/.test(css));
 
 // ── 2. A spinner sits beside "Agent is working…" ───────────────────────────
 ok("cover markup includes the spinner before the label",

@@ -98,6 +98,9 @@
     { name: "Mistral", url: "https://chat.mistral.ai/code" },
   ];
   const TARGET_STORAGE_KEY = "zsSelectedMcpTarget";
+  const DEFAULT_TARGET_ID = "vscode";
+  const normalizeTargetId = (id) =>
+    typeof id === "string" && id && id !== "none" ? id : DEFAULT_TARGET_ID;
 
   // ── Background (multi-tab) sessions ─────────────────────────────────────
   // By default a session PARKS while its tab is hidden (see waitVisible): a
@@ -140,15 +143,25 @@
     return backgroundSessions;
   }
 
-  let selectedTargetId = "none";
+  let selectedTargetId = DEFAULT_TARGET_ID;
   try {
     chrome.storage.local.get(TARGET_STORAGE_KEY, (result) => {
       const saved = result && result[TARGET_STORAGE_KEY];
       if (typeof saved === "string" && saved) {
-        selectedTargetId = saved;
+        selectedTargetId = normalizeTargetId(saved);
+        if (selectedTargetId !== saved) {
+          try {
+            chrome.storage.local.set({ [TARGET_STORAGE_KEY]: selectedTargetId }, () => {
+              const error = chrome.runtime && chrome.runtime.lastError;
+              if (error) console.error("[snapgentV3] Could not migrate selected MCP target:", error);
+            });
+          } catch (error) {
+            console.error("[snapgentV3] Could not migrate selected MCP target:", error);
+          }
+        }
         refreshActiveToolNames();
         if (ui.setTarget) {
-          ui.setTarget(saved);
+          ui.setTarget(selectedTargetId);
           bg({ type: "status" }).then((status) => status && ui.setStatus(status));
         }
       }
@@ -340,7 +353,7 @@
     A.sendToken = P.lastAssistantId ? P.lastAssistantId() : undefined;
   }
 
-  async function submitAndGetBase(text, images) {
+  async function submitAndGetBase(text, images, abortOnSendFailure = false) {
     captureSendToken();
     diag("send", { text: String(text).slice(0, 60), busy: P.isBusyNow() });
     A.injecting = true;
@@ -376,6 +389,7 @@
       // feedback to be sent several times. Send ONLY while visible.
       let tries = 0;
       let messageSent = false;
+      let sendUnconfirmed = false;
       const maxTries = Number.isInteger(P.sendRetryLimit) && P.sendRetryLimit > 0
         ? P.sendRetryLimit
         : 4;
@@ -386,7 +400,14 @@
         }
         await jitterBeforeSend();
         diag("submit.typeAndSend", { hasImages: !!(images && images.length) });
-        await P.typeAndSend(text, images);
+        const typed = await P.typeAndSend(text, images);
+        if (typed === false) {
+          diag("send.emptyComposer", { tries });
+          tries++;
+          await sleep(250 + tries * 250);
+          if (A.stop) break;
+          continue;
+        }
         // Re-arm the pre-hide window NOW that typeAndSend has returned (the send
         // was just clicked, so our result turn is about to render). The initial
         // arm above can EXPIRE during an image upload - typeAndSend blocks ~3-6s
@@ -399,12 +420,30 @@
         // The site clears the textarea as soon as the send is accepted - faster
         // and more reliable than waiting for a DOM turn count change.
         await waitFor(() => {
-          if (P.editorText().trim() === "") messageSent = true;
-          return messageSent || landed();
+          if (landed() || (abortOnSendFailure && P.reliableCounts && P.isGenerating())) {
+            messageSent = true;
+            return true;
+          }
+          if (!(abortOnSendFailure && P.reliableCounts) && P.editorText().trim() === "") {
+            messageSent = true;
+            return true;
+          }
+          return false;
         }, 3500);
         tries++;
+        if (abortOnSendFailure && P.reliableCounts &&
+            !messageSent && P.editorText().trim() === "" && !landed()) {
+          sendUnconfirmed = true;
+          break;
+        }
       }
       if (messageSent) diag("send.cleared", { tries });
+      if (sendUnconfirmed) {
+        diag("send.unconfirmed", { tries });
+        ui.banner("warn", "Start message not confirmed",
+          `${P.displayName} cleared the composer, but no new turn appeared. Check the chat before clicking Start again.`);
+        return null;
+      }
       // All retries exhausted with NO evidence the message landed (textarea never
       // cleared, no new turn). Silently returning here left the loop waiting for
       // a reply that will never come (~60s "empty" timeout) with zero explanation
@@ -413,6 +452,14 @@
       // themselves instead of watching a stuck bar.
       if (!messageSent && !landed() && !A.stop) {
         diag("send.failed", { tries });
+        if (typeof P.clearComposer === "function") {
+          try { await P.clearComposer(); } catch {}
+        }
+        if (abortOnSendFailure) {
+          ui.banner("warn", "Start message not sent",
+            `${P.displayName} did not accept the startup message. Check the composer and click Start again.`);
+          return null;
+        }
         ui.banner("warn", "Message could not be sent",
           `Send "continue" to resume.`);
       }
@@ -2191,8 +2238,8 @@
       if (selectedTargetId === "vscode") await loadWorkspaceSkills();
       if (!alive()) return;
       const prompt = systemPrompt();
-      const base = await submitAndGetBase(prompt);
-      if (!alive()) return;
+      const base = await submitAndGetBase(prompt, undefined, true);
+      if (!alive() || base === null) return;
       // (syncSessionState pins A.startingKey to the conversation id once the chat
       // has content, and aborts this bootstrap if the user opens a new empty chat.)
       decorate.sweep(); // show the animated "Starting Up" chip immediately
@@ -2933,11 +2980,10 @@
           <button id="zs-stop" hidden>■ Stop</button>
           <div class="zs-target-wrap" title="Choose which MCP server receives commands">
             <select id="zs-target" aria-label="MCP target" hidden tabindex="-1">
-              <option value="none">None</option>
               <option value="vscode">VS Code</option>
               <option value="roblox">Roblox Studio</option>
             </select>
-            <button id="zs-target-btn" type="button" aria-haspopup="listbox" aria-label="Choose MCP target"><span id="zs-target-name"></span></button>
+            <button id="zs-target-btn" type="button" aria-haspopup="listbox" aria-label="Choose MCP target"><span id="zs-target-name">VS Code</span></button>
             <svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"><polyline points="6 9 12 15 18 9"/></svg>
           </div>
           <button id="zs-switch" aria-label="Switch AI and options" title="Switch AI and options"><span id="zs-switch-name"></span><svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"><polyline points="6 9 12 15 18 9"/></svg></button>
@@ -2959,16 +3005,29 @@
       if (swName) swName.textContent = P.displayName || P.id;
       setTarget(selectedTargetId);
       targetSelect.addEventListener("change", () => {
-        // Switching is always allowed (even while a session is running).
-        // After the new target is persisted, reload the page so the whole
-        // extension restarts cleanly against the newly selected MCP server.
-        selectedTargetId = targetSelect.value || "none";
-        const reloadPage = () => { try { location.reload(); } catch {} };
-        try {
-          chrome.storage.local.set({ [TARGET_STORAGE_KEY]: selectedTargetId }, reloadPage);
-        } catch (error) {
+        const previousTargetId = selectedTargetId;
+        const nextTargetId = normalizeTargetId(targetSelect.value);
+        const restorePreviousTarget = (error) => {
+          selectedTargetId = previousTargetId;
+          setTarget(previousTargetId);
+          renderBar();
           console.error("[snapgentV3] Could not save selected MCP target:", error);
-          reloadPage();
+          toast(`Could not save MCP target: ${String((error && error.message) || error)}`);
+        };
+        selectedTargetId = nextTargetId;
+        setTarget(nextTargetId);
+        renderBar();
+        try {
+          chrome.storage.local.set({ [TARGET_STORAGE_KEY]: nextTargetId }, () => {
+            const error = chrome.runtime && chrome.runtime.lastError;
+            if (error) {
+              restorePreviousTarget(error);
+              return;
+            }
+            location.reload();
+          });
+        } catch (error) {
+          restorePreviousTarget(error);
         }
       });
       menuEl = root.querySelector("#zs-menu");
@@ -3111,7 +3170,7 @@
     }
 
     function getTargetName(id = selectedTargetId) {
-      if (id === "none") return "None";
+      id = normalizeTargetId(id);
       if (id === "roblox") return "Roblox Studio";
       if (id === "vscode") return "VS Code";
       if (id === "effectcraft") return "EffectCraft";
@@ -3122,30 +3181,32 @@
       getTargetName().replace(/[&<>"']/g, (char) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[char]));
 
     function setTarget(id = selectedTargetId) {
-      if (!targetSelect) return;
+      id = normalizeTargetId(id);
       const options = [
-        { id: "none", name: "None" },
         { id: "vscode", name: "VS Code" },
         { id: "roblox", name: "Roblox Studio" },
         { id: "effectcraft", name: "EffectCraft" },
         ...mergedMcpServers()
           .filter((server) => !["vscode", "roblox", "effectcraft"].includes(server.id))
           .map((server) => ({ id: server.id, name: getTargetName(server.id) })),
-      ].filter((option) => option.id === "none" || isMcpEnabled(option.id));
+      ].filter((option) => isMcpEnabled(option.id));
       if (!options.some((option) => option.id === id)) {
         options.push({ id, name: id });
       }
+      const targetName = (options.find((option) => option.id === id) || { name: id }).name;
       const optionsKey = options.map((option) => `${option.id}:${option.name}`).join("|");
-      if (targetSelect.dataset.optionsKey !== optionsKey) {
+      if (targetSelect) {
+        if (targetSelect.dataset.optionsKey !== optionsKey) {
           targetSelect.innerHTML = options
             .map((option) => `<option value="${option.id.replace(/&/g, "&amp;").replace(/"/g, "&quot;")}">${option.name.replace(/[&<>"']/g, (char) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[char]))}</option>`)
             .join("");
-        targetSelect.dataset.optionsKey = optionsKey;
+          targetSelect.dataset.optionsKey = optionsKey;
+        }
+        targetSelect.value = id;
+        targetSelect.disabled = false; // never locked: the user may switch MCP target at any time
       }
-      targetSelect.value = id;
-      targetSelect.disabled = false; // never locked: the user may switch MCP target at any time
       const nameEl = root && root.querySelector("#zs-target-name");
-      if (nameEl) nameEl.textContent = (options.find((option) => option.id === id) || { name: id }).name;
+      if (nameEl) nameEl.textContent = targetName;
       if (targetMenuEl && !targetMenuEl.hidden) renderTargetMenu();
     }
 
@@ -3167,7 +3228,11 @@
       targetMenuEl.querySelectorAll(".zs-target-opt").forEach((b) =>
         b.addEventListener("click", () => {
           targetMenuEl.hidden = true;
-          if (b.dataset.id === selectedTargetId) return;
+          if (b.dataset.id === selectedTargetId) {
+            setTarget(selectedTargetId);
+            renderBar();
+            return;
+          }
           targetSelect.value = b.dataset.id;
           targetSelect.dispatchEvent(new Event("change"));
         }));
@@ -3472,6 +3537,7 @@
     function renderBar() {
       if (!bar) return;
       setTarget(selectedTargetId);
+      actionBtn.title = "";
       // indicator = an optional leading spinner; msg = the wrappable text.
       let toneClass = "standby", indicator = "", msg = "", label = "", kind = "", disabled = false, warn = false;
       // Orphaned page: check FIRST and return. Nothing below can be true any
@@ -4357,7 +4423,7 @@
     }
 
     build();
-    return { setStatus, setTarget, getTargetName, staleExtensionAlert, setStarted, setStarting, showStop, markStopping, inputCover, toast, banner, showImages, nudgeStart, updateStartGate, refreshSetup, getCustomPrompt, openMenu: (toSupport) => openMenuFn && openMenuFn(toSupport) };
+    return { setStatus, setTarget: (id) => { setTarget(id); renderBar(); }, getTargetName, staleExtensionAlert, setStarted, setStarting, showStop, markStopping, inputCover, toast, banner, showImages, nudgeStart, updateStartGate, refreshSetup, getCustomPrompt, openMenu: (toSupport) => openMenuFn && openMenuFn(toSupport) };
   })();
 
   // ── Live token + timer, shown ONLY on a tool call's chip detail. The

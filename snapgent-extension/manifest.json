@@ -56,7 +56,7 @@
     {
       "matches": ["https://chat.deepseek.com/*"],
       "js": ["core/config.js", "core/antislop-data.js", "core/parser.js", "core/guard.js", "providers/deepseek.js", "core/main.js"],
-      "css": ["overlay.css"],
+      "css": ["overlay.css", "overlay-neumorphism.css"],
       "run_at": "document_idle"
     },
     {
@@ -68,61 +68,61 @@
     {
       "matches": ["https://chatgpt.com/*", "https://chat.openai.com/*"],
       "js": ["core/config.js", "core/antislop-data.js", "core/parser.js", "core/guard.js", "providers/chatgpt.js", "core/main.js"],
-      "css": ["overlay.css"],
+      "css": ["overlay.css", "overlay-neumorphism.css"],
       "run_at": "document_idle"
     },
     {
       "matches": ["https://claude.ai/*"],
       "js": ["core/config.js", "core/antislop-data.js", "core/parser.js", "core/guard.js", "providers/claude.js", "core/main.js"],
-      "css": ["overlay.css"],
+      "css": ["overlay.css", "overlay-neumorphism.css"],
       "run_at": "document_idle"
     },
     {
       "matches": ["https://gemini.google.com/*"],
       "js": ["core/config.js", "core/antislop-data.js", "core/parser.js", "core/guard.js", "providers/gemini.js", "core/main.js"],
-      "css": ["overlay.css"],
+      "css": ["overlay.css", "overlay-neumorphism.css"],
       "run_at": "document_idle"
     },
     {
       "matches": ["https://www.kimi.ai/*", "https://kimi.ai/*"],
       "js": ["core/config.js", "core/antislop-data.js", "core/parser.js", "core/guard.js", "providers/kimi.js", "core/main.js"],
-      "css": ["overlay.css"],
+      "css": ["overlay.css", "overlay-neumorphism.css"],
       "run_at": "document_idle"
     },
     {
       "matches": ["https://chat.z.ai/*"],
       "js": ["core/config.js", "core/antislop-data.js", "core/parser.js", "core/guard.js", "providers/glm.js", "core/main.js"],
-      "css": ["overlay.css"],
+      "css": ["overlay.css", "overlay-neumorphism.css"],
       "run_at": "document_idle"
     },
     {
       "matches": ["https://arena.ai/*"],
       "js": ["core/config.js", "core/antislop-data.js", "core/parser.js", "core/guard.js", "providers/arena.js", "core/main.js"],
-      "css": ["overlay.css"],
+      "css": ["overlay.css", "overlay-neumorphism.css"],
       "run_at": "document_idle"
     },
     {
       "matches": ["https://www.meta.ai/*", "https://meta.ai/*"],
       "js": ["core/config.js", "core/antislop-data.js", "core/parser.js", "core/guard.js", "providers/meta.js", "core/main.js"],
-      "css": ["overlay.css"],
+      "css": ["overlay.css", "overlay-neumorphism.css"],
       "run_at": "document_idle"
     },
     {
       "matches": ["https://ptero.pro/*"],
       "js": ["core/config.js", "core/antislop-data.js", "core/parser.js", "core/guard.js", "providers/ptero.js", "core/main.js"],
-      "css": ["overlay.css"],
+      "css": ["overlay.css", "overlay-neumorphism.css"],
       "run_at": "document_idle"
     },
     {
       "matches": ["https://grok.com/*"],
       "js": ["core/config.js", "core/antislop-data.js", "core/parser.js", "core/guard.js", "providers/grok.js", "core/main.js"],
-      "css": ["overlay.css"],
+      "css": ["overlay.css", "overlay-neumorphism.css"],
       "run_at": "document_idle"
     },
     {
       "matches": ["https://chat.mistral.ai/*"],
       "js": ["core/config.js", "core/antislop-data.js", "core/parser.js", "core/guard.js", "providers/mistral.js", "core/main.js"],
-      "css": ["overlay.css"],
+      "css": ["overlay.css", "overlay-neumorphism.css"],
       "run_at": "document_idle"
     },
     {
@@ -134,13 +134,13 @@
     {
       "matches": ["https://chat.qwen.ai/*"],
       "js": ["core/config.js", "core/antislop-data.js", "core/parser.js", "core/guard.js", "providers/qwen.js", "core/main.js"],
-      "css": ["overlay.css"],
+      "css": ["overlay.css", "overlay-neumorphism.css"],
       "run_at": "document_idle"
     },
     {
       "matches": ["https://coder.qwen.ai/*"],
       "js": ["core/config.js", "core/antislop-data.js", "core/parser.js", "core/guard.js", "providers/qwen-coder.js", "core/main.js"],
-      "css": ["overlay.css"],
+      "css": ["overlay.css", "overlay-neumorphism.css"],
       "run_at": "document_idle"
     }
   ]

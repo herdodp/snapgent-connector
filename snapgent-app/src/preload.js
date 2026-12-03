@@ -66,6 +66,8 @@ if (provider && isTop && location.protocol === "https:") {
       return cb ? undefined : p;
     },
     onMessage: { addListener: (fn) => listeners.add(fn), removeListener: (fn) => listeners.delete(fn) },
+    // Trusted Enter keypress (main process sendInputEvent); only honoured on Gemini.
+    nativeEnter: () => ipcRenderer.invoke("zs:native-enter").catch(() => false),
   };
   const local = {
     get(keys, cb) {

@@ -16,10 +16,9 @@
 //    Types CSP: innerHTML assignment THROWS. Inject text via select-all +
 //    document.execCommand("insertText") - validated to update Angular state.
 //  - The primary action button (in <input-area-v2>) is identified by its
-//    <mat-icon fonticon>: "arrow_upward" = send (text present), "stop" =
-//    generating (whole stream, start to end - no indicatorless reasoning
-//    phase like DeepSeek), "mic" = idle empty. aria-labels are localized,
-//    fonticon names are NOT - we anchor on fonticon.
+//    <mat-icon fonticon> or accessible label: "arrow_upward" = send (text
+//    present), "stop" = generating, "mic" = idle empty. aria-labels are
+//    localized; fonticon names are not.
 //  - No truncation "Continue" button; no per-turn "stopped" marker we can
 //    rely on → findContinueBtn/turnHalted return null/false.
 // eslint-disable-next-line no-unused-vars
@@ -122,16 +121,27 @@ const ZSProvider = (() => {
   // the send hooks intact (otherwise our own textarea would defeat it and the
   // hooks could swallow the site's login button).
   const getEditor = () => {
-    for (const sel of [S.editor, ".ql-editor"]) {
-      for (const e of document.querySelectorAll(sel)) {
-        if (!e.closest("#zs-root")) return e;
-      }
-    }
-    return null;
+    const editors = [...new Set([
+      ...document.querySelectorAll(S.editor),
+      ...document.querySelectorAll(".ql-editor"),
+    ])].filter((editor) => !editor.closest("#zs-root"));
+    const visible = editors.filter((editor) => editor.getClientRects().length > 0);
+    return visible.find((editor) => editor.closest(S.inputArea)) || visible[0] || null;
   };
   const editorText = () => {
     const e = getEditor();
     return e ? e.textContent || "" : "";
+  };
+  // Quill turns a leading "- " / "* " into a bullet, so the editor's innerText
+  // no longer contains the marker. Strip list markers from both sides before
+  // comparing, otherwise the match never succeeds and every retry re-types the
+  // prompt on top of the previous one.
+  const normalizeEditorText = (text) => String(text || "")
+    .replace(/(^|\n)[ \t]*[-*\u2022][ \t]+/g, "$1")
+    .replace(/\s+/g, " ").trim();
+  const editorTextMatches = (text) => {
+    const e = getEditor();
+    return !!e && normalizeEditorText(e.innerText || e.textContent) === normalizeEditorText(text);
   };
 
   const lastAssistant = () => {
@@ -185,11 +195,44 @@ const ZSProvider = (() => {
     return i ? (i.getAttribute("fonticon") || i.getAttribute("data-mat-icon-name") || (i.textContent || "").trim()) : "";
   };
   function actionButtons() {
-    const box = document.querySelector(S.inputArea);
-    return box ? [...box.querySelectorAll("button")].filter((b) => b.offsetParent !== null) : [];
+    const ed = getEditor();
+    const box = (ed && ed.closest(S.inputArea)) || document.querySelector(S.inputArea);
+    return box ? [...box.querySelectorAll("button")].filter((b) => b.getClientRects().length > 0) : [];
   }
+  const buttonLabel = (button) => [
+    button.getAttribute("aria-label"),
+    button.getAttribute("data-test-id"),
+    button.getAttribute("data-testid"),
+    button.getAttribute("title"),
+    button.innerText,
+    button.textContent,
+    iconName(button),
+  ].filter(Boolean).join(" ").toLowerCase();
   const findButtonByIcon = (name) => actionButtons().find((b) => iconName(b) === name) || null;
-  const sendButton = () => findButtonByIcon("arrow_upward");
+  const SEND_ICON_NAMES = new Set(["arrow_upward", "arrow_forward", "send", "send_outline", "north"]);
+  const SEND_BUTTON_LABEL = /(?:^|[\s_-])(send|submit|kirim|envoyer|senden|enviar|invia)(?:$|[\s_-])/i;
+  const sendButton = () => actionButtons().find((button) => {
+    if (button.disabled || button.getAttribute("aria-disabled") === "true") return false;
+    const icon = iconName(button).toLowerCase();
+    if (SEND_ICON_NAMES.has(icon)) return true;
+    const label = buttonLabel(button);
+    if (/\b(stop|cancel|hentikan|berhenti|batalkan)\b/i.test(label)) return false;
+    return SEND_BUTTON_LABEL.test(label);
+  }) || null;
+  function clickActionButton(button) {
+    const rect = button.getBoundingClientRect();
+    const pointer = {
+      bubbles: true, cancelable: true, composed: true, view: window,
+      button: 0, pointerId: 1, pointerType: "mouse", isPrimary: true,
+      clientX: rect.left + rect.width / 2,
+      clientY: rect.top + rect.height / 2,
+    };
+    button.dispatchEvent(new PointerEvent("pointerdown", { ...pointer, buttons: 1 }));
+    button.dispatchEvent(new MouseEvent("mousedown", { ...pointer, buttons: 1 }));
+    button.dispatchEvent(new PointerEvent("pointerup", { ...pointer, buttons: 0 }));
+    button.dispatchEvent(new MouseEvent("mouseup", { ...pointer, buttons: 0 }));
+    button.click();
+  }
   const stopButton = () => findButtonByIcon("stop");
 
   // ── Generation detection ──────────────────────────────────────────────────
@@ -231,7 +274,8 @@ const ZSProvider = (() => {
     const now = Date.now();
     if (stop) {
       if (!_stopSince) _stopSince = now;
-      return (now - _streamAt < WEDGE_MS) || (now - _stopSince < 2000);
+      const streamIsLive = !!_streamItem && _streamMax > 1 && now - _streamAt < WEDGE_MS;
+      return streamIsLive || (now - _stopSince < 2000);
     }
     _stopSince = 0;
     return grewWithin(timings.GEN_IDLE_MS);
@@ -386,13 +430,18 @@ const ZSProvider = (() => {
   // Yielding does not make the insert faster, it makes the page stay alive while
   // it happens - and lets the Stop button remain usable.
   const INSERT_CHUNK_LINES = 120;
-  async function setEditorText(ed, text) {
+  function selectEditorContents(ed) {
     ed.focus();
-    const sel = window.getSelection();
+    if (document.execCommand("selectAll")) return;
+    const selection = window.getSelection();
     const range = document.createRange();
     range.selectNodeContents(ed);
-    sel.removeAllRanges();
-    sel.addRange(range);
+    selection.removeAllRanges();
+    selection.addRange(range);
+  }
+
+  async function setEditorText(ed, text) {
+    selectEditorContents(ed);
     const lines = String(text).split("\n");
     const t0 = Date.now();
     for (let i = 0; i < lines.length; i++) {
@@ -401,6 +450,25 @@ const ZSProvider = (() => {
       if (i && i % INSERT_CHUNK_LINES === 0) await sleep(0);
     }
     if (lines.length > INSERT_CHUNK_LINES) diag("send.insertDone", { lines: lines.length, ms: Date.now() - t0 });
+  }
+
+  async function pasteEditorText(ed, text) {
+    selectEditorContents(ed);
+    const clipboard = new DataTransfer();
+    clipboard.setData("text/plain", text);
+    ed.dispatchEvent(new ClipboardEvent("paste", {
+      clipboardData: clipboard,
+      bubbles: true,
+      cancelable: true,
+    }));
+    return waitFor(() => editorTextMatches(text), 3000);
+  }
+
+  async function setAndVerifyEditorText(ed, text) {
+    await setEditorText(ed, text);
+    if (editorTextMatches(text)) return true;
+    diag("send.pasteFallback", { expected: text.length, actual: editorText().length });
+    return pasteEditorText(ed, text);
   }
 
   async function typeAndSend(text, images) {
@@ -421,7 +489,10 @@ const ZSProvider = (() => {
       // calls with 3 different files, and the model's replies stayed generic
       // - it never got one coherent image). So: only retype if the text isn't
       // already there, and only attach if nothing is pending yet.
-      if (editorText() !== text) await setEditorText(ed, text);
+      if (!editorTextMatches(text) && !(await setAndVerifyEditorText(ed, text))) {
+        diag("send.textNotAccepted", { expected: text.length, actual: editorText().length });
+        return false;
+      }
       const hasPendingAttachment = () => {
         const box = document.querySelector(S.inputArea);
         return !!(box && box.querySelector("[class*='preview'], [class*='thumbnail']"));
@@ -444,18 +515,64 @@ const ZSProvider = (() => {
       // an empty editor and therefore no send button - the "Start did nothing,
       // the system prompt was never sent" report. Retyping now that the stop is
       // cleared is safe: the editor is either empty or holds our own text.
-      if (!sendButton() && editorText() !== text) {
+      if (!sendButton() && !editorTextMatches(text)) {
         diag("send.retype", {});
-        await setEditorText(ed, text);
+        if (!(await setAndVerifyEditorText(ed, text))) {
+          diag("send.textNotAccepted", { expected: text.length, actual: editorText().length });
+          return false;
+        }
         await waitFor(() => !!sendButton(), 2000);
       }
       const btn = sendButton();
       diag("send.click", { found: !!btn, pending: hasPendingAttachment() });
-      if (btn) { btn.click(); return; }
-      // Fallback: Enter sends in Gemini's composer.
-      const o = { key: "Enter", code: "Enter", keyCode: 13, which: 13, bubbles: true, cancelable: true };
-      ed.dispatchEvent(new KeyboardEvent("keydown", o));
-      ed.dispatchEvent(new KeyboardEvent("keyup", o));
+      // Auto-send: click the send button when it exists, then ALWAYS follow up
+      // with Enter if the composer still holds our text shortly after. Gemini can
+      // ignore a synthetic click, so one method alone is not enough.
+      const sentOrBusy = () => editorText().trim() === "" || isGenerating();
+      const pressEnter = () => {
+        const o = { key: "Enter", code: "Enter", keyCode: 13, which: 13, bubbles: true, cancelable: true, composed: true, view: window };
+        try { ed.focus(); } catch {}
+        diag("send.enterFallback", { hadButton: !!btn });
+        ed.dispatchEvent(new KeyboardEvent("keydown", o));
+        ed.dispatchEvent(new KeyboardEvent("keypress", o));
+        ed.dispatchEvent(new KeyboardEvent("keyup", o));
+      };
+      if (btn) {
+        clickActionButton(btn);
+        if (await waitFor(sentOrBusy, 1500)) return true;
+      }
+      // Desktop app: ask the main process for a REAL (trusted) Enter first.
+      // Gemini ignores synthetic key events, so this is the path that can work.
+      try {
+        if (typeof chrome !== "undefined" && chrome.runtime && typeof chrome.runtime.nativeEnter === "function") {
+          try { ed.focus(); } catch {}
+          const native = await chrome.runtime.nativeEnter();
+          diag("send.nativeEnter", { ok: !!native });
+          if (native && await waitFor(sentOrBusy, 2000)) return true;
+        }
+      } catch (e) { diag("send.nativeEnterFailed", { err: String((e && e.message) || e) }); }
+      pressEnter();
+      await waitFor(sentOrBusy, 1500);
+      return true;
+    } finally {
+      if (relock) { const e2 = getEditor(); if (e2) e2.setAttribute("contenteditable", "false"); }
+    }
+  }
+
+  // Empty the composer of a draft we typed but could not send. Gemini keeps
+  // unsent drafts, so without this a failed Start leaves the system prompt
+  // sitting in the box and it reappears when the user switches back to the tab.
+  async function clearComposer() {
+    const ed = getEditor();
+    if (!ed) return false;
+    const relock = _locked;
+    if (relock) ed.setAttribute("contenteditable", "true");
+    try {
+      selectEditorContents(ed);
+      document.execCommand("delete");
+      const ok = !editorText().trim();
+      diag("composer.cleared", { ok });
+      return ok;
     } finally {
       if (relock) { const e2 = getEditor(); if (e2) e2.setAttribute("contenteditable", "false"); }
     }
@@ -698,7 +815,7 @@ const ZSProvider = (() => {
     streamLen, snapshot,
     // composer / state
     getEditor, editorText, chatIsEmpty, isFreshChat, composerFrame, barMount,
-    setInputLock, typeAndSend, stopGeneration,
+    setInputLock, typeAndSend, stopGeneration, clearComposer,
     isGenerating, isBusyNow, isHardGenerating,
     enforceComposer, ensureComposerReady,
     turnHalted, findContinueBtn, clickContinueBtn,

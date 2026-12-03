@@ -135,6 +135,22 @@ ipcMain.handle("zs:storage-set", (e, items) => {
   return true;
 });
 
+// Real (trusted) Enter keypress for Gemini, whose composer ignores synthetic
+// key/click events. Restricted to the trusted sender on gemini.google.com and
+// it can only press Enter: no arbitrary key or text is accepted from the page.
+ipcMain.handle("zs:native-enter", (e) => {
+  if (!trustedSender(e)) return false;
+  try {
+    const wc = view.webContents;
+    if (new URL(wc.getURL()).hostname !== "gemini.google.com") return false;
+    wc.focus();
+    wc.sendInputEvent({ type: "keyDown", keyCode: "Enter" });
+    wc.sendInputEvent({ type: "char", keyCode: "Enter" });
+    wc.sendInputEvent({ type: "keyUp", keyCode: "Enter" });
+    return true;
+  } catch { return false; }
+});
+
 // ---------------------------------------------------------------- history / toolbar
 function addHistory(url, title) {
   if (!/^https?:/.test(url)) return;
