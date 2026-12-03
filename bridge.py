@@ -170,6 +170,7 @@ es.onmessage=()=>{};
 }));
 poll(); setInterval(poll,1000);
 </script></body></html>"""
+MCP_START_TIMEOUT = 90.0  # uvx cold start can take ~a minute on first run
 MCP_PROTOCOL_VERSION = "2024-11-05"
 BRIDGE_VERSION = "3.9.15"
 MAX_LOG_CHARS = 1000
@@ -285,10 +286,10 @@ class MCPServer:
                         "capabilities": {},
                         "clientInfo": {"name": "snapgent-bridge", "version": BRIDGE_VERSION},
                     },
-                    timeout=12,
+                    timeout=MCP_START_TIMEOUT,
                 )
                 await self._notify("notifications/initialized")
-                result = await self._request("tools/list", {}, timeout=20)
+                result = await self._request("tools/list", {}, timeout=MCP_START_TIMEOUT)
                 raw_tools = result.get("tools", []) if isinstance(result, dict) else []
                 if not isinstance(raw_tools, list):
                     raise RuntimeError("MCP tools/list returned an invalid tool list.")
@@ -388,11 +389,23 @@ class MCPServer:
     ) -> Dict[str, Any]:
         if not self.alive:
             raise RuntimeError(self.error or f"{self.server_id} MCP server is offline.")
-        result = await self._request(
-            "tools/call",
-            {"name": tool_name, "arguments": arguments},
-            timeout=timeout,
-        )
+        try:
+            result = await self._request(
+                "tools/call",
+                {"name": tool_name, "arguments": arguments},
+                timeout=timeout,
+            )
+        except asyncio.TimeoutError:
+            # A single-threaded MCP server wedged inside one call never answers again,
+            # so stop it: `_monitor_servers` sees it as dead and respawns it, and the
+            # calls queued behind the wedged one fail fast instead of hanging.
+            log(
+                f"[{self.server_id}] {tool_name} timed out after {timeout:g}s; "
+                "restarting the MCP server."
+            )
+            self.error = f"{self.server_id} MCP server restarted after a tool timeout."
+            await self.stop()
+            raise
         return result if isinstance(result, dict) else {"content": [{"text": str(result)}]}
 
     async def _read_stdout(self) -> None:

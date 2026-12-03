@@ -36,3 +36,6 @@ __pycache__/
 
 # Editor local backups
 *.bak-*
+
+# local venv for the macOS bridge
+.venv/

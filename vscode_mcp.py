@@ -252,13 +252,15 @@ def find_files(path: str = ".", pattern: str = "*") -> List[str]:
         raise FileNotFoundError(f"Path not found: {path}")
     if not base.is_dir():
         raise NotADirectoryError(f"Not a directory: {path}")
-    matches = [
-        _relative(file_path, root)
-        for file_path in _iter_files(base)
-        if fnmatch.fnmatch(file_path.name, pattern)
-        or fnmatch.fnmatch(_relative(file_path, base), pattern)
-    ]
-    return matches[:MAX_RESULTS]
+    matches: List[str] = []
+    for file_path in _iter_files(base):
+        if fnmatch.fnmatch(file_path.name, pattern) or fnmatch.fnmatch(
+            _relative(file_path, base), pattern
+        ):
+            matches.append(_relative(file_path, root))
+            if len(matches) >= MAX_RESULTS:
+                break
+    return matches
 
 
 def search_files(path: str, query: str, file_pattern: str = "*", case_sensitive: bool = False) -> List[Dict[str, Any]]:
