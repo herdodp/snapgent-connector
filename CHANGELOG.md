@@ -2,6 +2,26 @@
 
 All notable changes to snapgentV3 Free are documented here.
 
+## [V3.9.17] - 2026-12-04
+
+### Added
+- **Save session.** A new "Save session" toggle in the Snapgent menu (on by default) keeps a
+  running log of the agent's tool calls and writes it as a markdown handoff file to
+  `snapgent-extension/sessions/`, so another AI can continue the work if the current one stops
+  (usage limit, error, Stop or closed tab). It saves every 3 tool calls or 60 seconds, and again
+  when the loop ends. Available for the VS Code and Roblox Studio targets. Files are written
+  through the VS Code server, and the latest 5 sessions are also kept in the browser as a
+  fallback when that server is unreachable. The `sessions/` folder is git-ignored because it
+  can contain sensitive chat data.
+- New loader animation (ring with gradient core) for the bar's starting state and the working
+  cover.
+
+### Changed
+- The bar status reads "Start engine" while starting, and the working cover reads "Processing".
+- The status line no longer shows the tool count.
+- DeepSeek is hidden from the Switch AI list (disabled, not removed).
+- Extension, Python bridge and Snapgent App status version bumped to **3.9.17**.
+
 ## [V3.9.16] - 2026-12-03
 
 ### Added

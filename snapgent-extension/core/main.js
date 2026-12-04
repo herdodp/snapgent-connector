@@ -83,7 +83,7 @@
   // AI chat sites snapgentV3 works on. Keep in sync with manifest.json
   // content_scripts and background.js PROVIDER_URLS when adding a provider.
   const AI_SITES = [
-    { name: "DeepSeek", url: "https://chat.deepseek.com/" },
+    // { name: "DeepSeek", url: "https://chat.deepseek.com/" }, // hidden from UI bar (disabled, not deleted)
     { name: "ChatGPT", url: "https://chatgpt.com/" },
     { name: "Claude", url: "https://claude.ai/new" },
     { name: "Gemini", url: "https://gemini.google.com/app" },
@@ -228,6 +228,150 @@
     mcpEnabled = { ...mcpEnabled, [id]: !!on };
     try { chrome.storage.local.set({ [MCP_ENABLED_KEY]: mcpEnabled }); } catch {}
   }
+
+  // -- Session journal (Save session) ------------------------------------
+  // Keeps a running log of the agent's tool calls and writes it as a markdown
+  // handoff file, so another AI can continue the work if this one stops (usage
+  // limit, error, closed tab). Only for the VS Code and Roblox Studio targets.
+  // The browser cannot write to disk, so the file goes through the bridge: the
+  // VS Code server's write_file (also used when the selected target is Roblox
+  // Studio). The latest sessions are also kept in chrome.storage.local as a
+  // fallback for when VS Code is not reachable.
+  const ZS_SESS_DIR = "snapgent-extension/sessions";
+  const ZS_SESS_KEY = "zsSaveSession";
+  const ZS_SESS_BACKUP_KEY = "zsSessionBackup";
+  const ZS_SESS_MAX_STEPS = 200;
+  const ZS_SESS_EVERY = 3;
+  const ZS_SESS_MS = 60000;
+  let zsSessOn = true;
+  try {
+    chrome.storage.local.get(ZS_SESS_KEY, (r) => {
+      if (r && typeof r[ZS_SESS_KEY] === "boolean") zsSessOn = r[ZS_SESS_KEY];
+    });
+  } catch {}
+  function zsSessSetOn(on) {
+    zsSessOn = !!on;
+    try { chrome.storage.local.set({ [ZS_SESS_KEY]: zsSessOn }); } catch {}
+  }
+  function zsSessTargetOk() { return selectedTargetId === "vscode" || selectedTargetId === "roblox"; }
+  const zsSess = { key: null, file: "", startedAt: 0, steps: [], total: 0, sinceSave: 0, lastSaveAt: 0, note: "", saving: false, queued: null, dirDone: false, warned: false };
+  function zsSessClip(v, n) {
+    const s = String(v == null ? "" : v).replace(/\s+/g, " ").trim();
+    return s.length > n ? s.slice(0, n) + " [cut]" : s;
+  }
+  function zsSessReset(key) {
+    const d = new Date();
+    const p2 = (n) => String(n).padStart(2, "0");
+    const stamp = `${d.getFullYear()}${p2(d.getMonth() + 1)}${p2(d.getDate())}-${p2(d.getHours())}${p2(d.getMinutes())}${p2(d.getSeconds())}`;
+    zsSess.key = key;
+    zsSess.startedAt = d.getTime();
+    zsSess.steps = [];
+    zsSess.total = 0;
+    zsSess.sinceSave = 0;
+    zsSess.lastSaveAt = 0;
+    zsSess.note = "";
+    zsSess.dirDone = false;
+    zsSess.file = `${ZS_SESS_DIR}/${stamp}-${P.id}-${selectedTargetId}.md`;
+  }
+  function zsSessMarkdown(status) {
+    const L = [];
+    L.push("# snapgentV3 session handoff", "");
+    L.push("> Saved automatically so another AI can continue this work if the current one stops (usage limit, error, closed tab).", "");
+    L.push(`- Status: ${status}${zsSess.note ? " - " + zsSess.note : ""}`);
+    L.push(`- Saved at: ${new Date().toISOString()}`);
+    L.push(`- Started at: ${new Date(zsSess.startedAt).toISOString()}`);
+    L.push(`- AI site: ${P.displayName || P.id}`);
+    L.push(`- MCP target: ${selectedTargetId}`);
+    L.push(`- Conversation: ${location.href}`);
+    L.push(`- Tool calls so far: ${zsSess.total}${zsSess.total > zsSess.steps.length ? ` (last ${zsSess.steps.length} shown)` : ""}`, "");
+    L.push("## How to continue (for the next AI)", "");
+    L.push("1. Read the steps below to see what was already done. Do not repeat finished steps.");
+    L.push("2. Check the real state before editing (git_status / git_diff, or the Studio state), because the last step may have been cut off.");
+    L.push("3. Continue from the last step. If the original goal is unclear, ask the user.", "");
+    L.push("## Steps", "");
+    const base = zsSess.total - zsSess.steps.length;
+    zsSess.steps.forEach((s, i) => {
+      L.push(`${base + i + 1}. [${new Date(s.at).toISOString().slice(11, 19)}] ${s.ok ? "ok" : "ERROR"} ${s.tool} ${s.args}`);
+      L.push(`   result: ${s.out}`);
+    });
+    return L.join("\n");
+  }
+  function zsSessBackup(content) {
+    try {
+      const c = String(content).slice(0, 60000);
+      const file = zsSess.file;
+      chrome.storage.local.get(ZS_SESS_BACKUP_KEY, (r) => {
+        const all = (r && r[ZS_SESS_BACKUP_KEY]) || {};
+        all[file] = { at: Date.now(), content: c };
+        const next = {};
+        Object.keys(all).sort((a, b) => all[b].at - all[a].at).slice(0, 5).forEach((k) => { next[k] = all[k]; });
+        chrome.storage.local.set({ [ZS_SESS_BACKUP_KEY]: next });
+      });
+    } catch {}
+  }
+  async function zsSessSave(status) {
+    if (!zsSessOn || !zsSessTargetOk() || !zsSess.file || !zsSess.steps.length) return;
+    if (zsSess.saving) { zsSess.queued = status; return; }
+    zsSess.saving = true;
+    zsSess.sinceSave = 0;
+    zsSess.lastSaveAt = Date.now();
+    const content = zsSessMarkdown(status);
+    zsSessBackup(content);
+    try {
+      const call = (name, args) => bg({ type: "call_tool", name, arguments: args, timeout: 15000, server: "vscode" });
+      if (!zsSess.dirDone) {
+        await call("create_directory", { path: ZS_SESS_DIR });
+        zsSess.dirDone = true;
+      }
+      const r = await call("write_file", { path: zsSess.file, content });
+      if (!r || r.ok === false) {
+        zsSess.dirDone = false;
+        diag("session.saveFail", { error: String((r && (r.error || r.kind)) || "no reply").slice(0, 120) });
+        if (!zsSess.warned) {
+          zsSess.warned = true;
+          try { ui.toast("Session not written to disk (VS Code server unreachable). A copy is kept in the browser."); } catch {}
+        }
+      } else {
+        diag("session.saved", { file: zsSess.file, steps: zsSess.steps.length, status });
+      }
+    } catch (e) {
+      diag("session.saveError", { msg: String((e && e.message) || e).slice(0, 120) });
+    } finally {
+      zsSess.saving = false;
+      const q = zsSess.queued;
+      zsSess.queued = null;
+      if (q) zsSessSave(q);
+    }
+  }
+  function zsSessRecord(call, feedback) {
+    if (!zsSessOn || !zsSessTargetOk()) return;
+    const key = P.conversationKey ? P.conversationKey() : "";
+    if (zsSess.key !== key || !zsSess.file) zsSessReset(key);
+    let argStr = "";
+    try { argStr = JSON.stringify(call.arguments || {}); } catch {}
+    const fb = String(feedback || "");
+    zsSess.total++;
+    zsSess.steps.push({
+      at: Date.now(),
+      tool: call.tool,
+      args: zsSessClip(argStr, 300),
+      ok: !fb.startsWith("ERROR"),
+      out: zsSessClip(fb.replace(/^Output of '[^']*':\n/, ""), 600),
+    });
+    if (zsSess.steps.length > ZS_SESS_MAX_STEPS) zsSess.steps.shift();
+    zsSess.sinceSave++;
+    if (zsSess.sinceSave >= ZS_SESS_EVERY || Date.now() - zsSess.lastSaveAt >= ZS_SESS_MS) zsSessSave("in progress");
+  }
+  function zsSessNote(text) { zsSess.note = zsSessClip(text, 200); }
+  function zsSessSectionHtml() {
+    const ok = zsSessTargetOk();
+    return `<section class="zs-menu-sec"><div class="zs-sec-label"><span>Session</span></div><label class="zs-mcp-row zs-skill-row${ok ? "" : " zs-skill-dim"}"${ok ? "" : ' title="Only available for VS Code and Roblox Studio"'}><span class="zs-mcp-row-info"><span class="zs-mcp-row-name">Save session</span><span class="zs-mcp-row-meta">Auto-save progress to ${ZS_SESS_DIR}/ so another AI can continue if this one stops</span></span><input type="checkbox" class="zs-mcp-check" id="zs-save-session" ${zsSessOn ? "checked" : ""} ${ok ? "" : "disabled"}><span class="zs-mcp-toggle"></span></label></section>`;
+  }
+  window.addEventListener("pagehide", () => {
+    try {
+      if (zsSessOn && zsSessTargetOk() && zsSess.steps.length && zsSess.sinceSave > 0) zsSessBackup(zsSessMarkdown("page closed"));
+    } catch {}
+  });
 
   const A = {
     running: false,
@@ -1655,6 +1799,7 @@
                         // Stop click that landed before this loop actually started
     A.loopKey = null; // pinned by syncSessionState once this chat has an id + content
     let truncCount = 0;
+    let zsEndStatus = "loop ended"; // status written to the session journal when the loop stops
     const MAX_TRUNC = 6;
     // Re-send the command list after this many successful tool calls. Kept high
     // so the reminder does not bloat the context too often.
@@ -1918,6 +2063,10 @@
             id: P.lastAssistantId ? P.lastAssistantId() : undefined,
           };
 
+          // Session journal: log this finished call (no-op unless Save session is on
+          // and the target is VS Code or Roblox Studio).
+          try { zsSessRecord(call, feedback); } catch {}
+
           // Re-inject the command list every REMIND_TOOLS_EVERY successful calls.
           // Appended UNDER the tool result and clearly marked as a reminder, so a
           // model that has drifted from the exact command names gets re-anchored
@@ -1955,7 +2104,15 @@
     } catch (e) {
       diag("loop.error", { msg: String((e && e.message) || e) });
       ui.banner("warn", "Internal loop error", String((e && e.message) || e));
+      zsEndStatus = "stopped by error";
+      try { zsSessNote(String((e && e.message) || e)); } catch {}
     } finally {
+      // Session journal: final save when the loop ends (stop, limit, error, or done).
+      // Decided here, before A.stop is reset below.
+      try {
+        if (A.stop) zsEndStatus = "stopped by user";
+        zsSessSave(zsEndStatus);
+      } catch {}
       A.running = false;
       A.stop = false;
       // Keep the "Stopping…" state while the site's stream is still draining
@@ -2242,7 +2399,7 @@
     workspaceSkills = allSkills.filter((s) => isSkillEnabled(s.name));
   }
 
-  // â”€â”€ Antislop: bundled skill (core/antislop-data.js), Word + VS Code only â”€â”€
+  // ── Antislop: bundled skill (core/antislop-data.js), Word + VS Code only ──
   // Word: a condensed rule set goes straight into the system prompt (there is no
   // workspace the model could read). VS Code: the skill files are installed into
   // .snapgent/skills/ (never overwriting) and the model reads them on demand.
@@ -4140,7 +4297,8 @@
            <div class="zs-sec-label zs-sec-label-row"><span>Switch AI</span><span><button id="zs-skills-settings" class="zs-gear" title="Skills" aria-label="Skills">&#9733;</button><button id="zs-mcp-settings" class="zs-gear" title="MCP settings" aria-label="MCP settings">&#9881;</button></span></div>
            <div class="zs-site-grid">${sites}</div>
          </section>
-         ${skillsSectionHtml()}`;
+         ${skillsSectionHtml()}
+         ${zsSessSectionHtml()}`;
       const open = (url) => { try { window.open(url, "_blank", "noopener"); } catch {} menuEl.hidden = true; };
       menuEl.querySelectorAll("button.zs-site-opt, .zs-tip-opt").forEach((b) =>
         b.addEventListener("click", () => open(b.dataset.u)));
@@ -4164,6 +4322,8 @@
         box.addEventListener("change", () => setSkillEnabled(box.dataset.name, box.checked)));
       const starBtn = menuEl.querySelector("#zs-skills-settings");
       if (starBtn) starBtn.addEventListener("click", (e) => { e.stopPropagation(); menuEl.hidden = true; openSkillsSettings(); });
+      const sessBox = menuEl.querySelector("#zs-save-session");
+      if (sessBox) sessBox.addEventListener("change", () => zsSessSetOn(sessBox.checked));
     }
 
     // ── First-time onboarding card (bridge missing) ─────────────────────────
@@ -4269,9 +4429,9 @@
       // chats share a key, and the conversation id only appears mid-bootstrap).
       else if (A.starting) {
         toneClass = "starting";
-        indicator = `<span class="zs-spin"></span>`;
-        msg = `Starting…`;
-        label = "Starting…"; kind = "starting"; disabled = true;
+        indicator = `<span class="zs-loader"><span class="zs-loader-inner"></span></span>`;
+        msg = `Start engine`;
+        label = "Start engine"; kind = "starting"; disabled = true;
       } else if (A.started && selectedTargetId !== "roblox") {
         const server = (A.bridge.servers || []).find((item) => item.id === selectedTargetId);
         const tools = activeTools().length || (server && server.tools) || 0;
@@ -4283,7 +4443,7 @@
           msg = `<b>Active</b> · ${targetNameHtml()} offline`;
         } else {
           toneClass = "active";
-          msg = `<b>Active</b>${tools ? ` · ${tools} tools` : ""} · ${targetNameHtml()}`;
+          msg = `<b>Active</b> · ${targetNameHtml()}`;
         }
       } else if (A.started) {
         // Prefer the ADVERTISED list length (A.toolList - the AGGREGATE catalogue
@@ -4319,7 +4479,7 @@
           // session (warn=false → no zs-state-warn red text). The full nag
           // still shows when NO server is usable (the branches below).
           toneClass = "warn";
-          msg = `<b>Active</b>${tools ? ` · ${tools} tools` : ""} · Roblox offline`;
+          msg = `<b>Active</b> · Roblox offline`;
         } else if (placeDown) {
           toneClass = "warn"; warn = true;
           msg = `<b>Active</b> · open a place in Studio`;
@@ -4331,7 +4491,7 @@
         } else {
           toneClass = "active";
           // The green "Agent active" text is the live status signal.
-          msg = `<b>Active</b>${tools ? ` · ${tools} tools` : ""}`;
+          msg = `<b>Active</b>`;
         }
       } else if (P.isFreshChat() || P.chatIsEmpty()) {
         // Treat ANY empty chat (no turns yet) as the standby/start case - not just
@@ -5004,7 +5164,7 @@
       if (!cover) {
         cover = document.createElement("div");
         cover.id = "zs-input-cover";
-        cover.innerHTML = `<span class="zs-cover-spin" aria-hidden="true"></span><span class="zs-cover-main">Agent is working…</span>`;
+        cover.innerHTML = `<span class="zs-loader" aria-hidden="true"><span class="zs-loader-inner"></span></span><span class="zs-cover-main">Processing</span>`;
         document.documentElement.appendChild(cover);
       }
       cover.dataset.on = "1"; // intent flag: keep the place() loop alive while set

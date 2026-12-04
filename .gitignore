@@ -36,3 +36,6 @@ __pycache__/
 
 # Editor local backups
 *.bak-*
+
+# Saved session handoff files (may contain sensitive chat data)
+snapgent-extension/sessions/

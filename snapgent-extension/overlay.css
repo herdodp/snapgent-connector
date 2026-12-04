@@ -765,6 +765,40 @@ div[contenteditable].zs-typing {
 .zs-spin.big { width: 26px; height: 26px; border-width: 3px; }
 @keyframes zs-rot { to { transform: rotate(360deg); } }
 
+/* ── loader: ring + gradient core (Uiverse.io by mrhyddenn, scaled down) ──
+   Used by the "Starting…" bar state and the "Agent is working…" cover. The
+   original is 80px on a white page; every size here is a fraction of --zs-ld,
+   and the ring fades instead of flashing to #fff so it stays visible on the
+   dark UI. The old .zs-spin / .zs-cover-spin rules stay for other callers. */
+.zs-loader {
+  --zs-ld: 18px;
+  position: relative; flex: none; display: inline-block;
+  width: var(--zs-ld); height: var(--zs-ld);
+  box-sizing: border-box; border-radius: 50%;
+  border: max(1px, calc(var(--zs-ld) * 0.0375)) solid rgba(229, 229, 229, 0.35);
+  animation: zs-loader-ring 1200ms ease-in-out infinite;
+}
+.zs-loader .zs-loader-inner {
+  position: absolute; top: 50%; left: 50%; display: block;
+  width: calc(var(--zs-ld) * 0.5); height: calc(var(--zs-ld) * 0.5);
+  transform: translate(-50%, -50%); transform-origin: 50% 50%;
+  border-radius: 50%;
+  background: linear-gradient(180deg, rgb(0, 140, 255) 0%, rgb(218, 67, 218) 100%);
+  box-shadow: 0 2px 5px rgba(0, 0, 0, 0.3);
+  animation: zs-loader-core 1200ms ease-in-out 600ms infinite;
+}
+@keyframes zs-loader-ring {
+  0%, 100% { border-width: max(1px, calc(var(--zs-ld) * 0.0375)); border-color: rgba(229, 229, 229, 0.35); }
+  50% { border-width: calc(var(--zs-ld) * 0.25); border-color: rgba(229, 229, 229, 0.1); }
+}
+@keyframes zs-loader-core {
+  0%, 100% { width: calc(var(--zs-ld) * 0.375); height: calc(var(--zs-ld) * 0.375); }
+  50% { width: calc(var(--zs-ld) * 0.6667); height: calc(var(--zs-ld) * 0.6667); }
+}
+@media (prefers-reduced-motion: reduce) {
+  .zs-loader, .zs-loader .zs-loader-inner { animation-duration: 2.4s; }
+}
+
 /* ── tool cards (replace tool JSON / sys prompt / results) ──────── */
 .zs-hidden > *:not(.zs-chip) { display: none !important; }
 /* Partial mask: the container also holds the model's answer (ChatGPT 2026-11
