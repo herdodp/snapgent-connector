@@ -25,7 +25,7 @@
     "name": "snapgentV3",
     "applicationCategory": "DeveloperApplication",
     "operatingSystem": "Windows, macOS, Linux",
-    "softwareVersion": "3.9.9",
+    "softwareVersion": "3.9.17",
     "description": "A free, open source browser extension and local bridge that lets the AI chat you already use control apps on your computer through MCP, such as VS Code, Roblox Studio and EffectCraft.",
     "url": "https://herdodp.github.io/snapgent-connector/",
     "image": "https://herdodp.github.io/snapgent-connector/assets/icon.png",
@@ -35,9 +35,10 @@
   }
   </script>
   <link rel="icon" href="assets/icon.png" type="image/png">
-  <link rel="stylesheet" href="styles.css?v=4">
+  <link rel="stylesheet" href="styles.css?v=5">
   <script>document.documentElement.classList.add('js');</script>
-  <script src="script.js?v=2" defer></script>
+  <script src="script.js?v=3" defer></script>
+  <script src="stats.js?v=1" defer></script>
 </head>
 <body>
   <a class="skip-link" href="#main">Skip to content</a>
@@ -57,6 +58,7 @@
         <a href="#targets">Targets</a>
         <a href="#providers">Providers</a>
         <a href="#app">App</a>
+        <a href="#community">Community</a>
         <a href="#install">Install</a>
         <a href="https://github.com/herdodp/snapgent-connector" target="_blank" rel="noopener">GitHub</a>
       </nav>
@@ -145,6 +147,7 @@
               <li>Keep a session working while its tab is in the background</li>
               <li>Allow commands from replies written on another device</li>
               <li>Changes to skills apply to the next chat session</li>
+              <li>Save session keeps a handoff file of the agent's work, so another AI can continue if the current one stops (VS Code and Roblox Studio targets)</li>
             </ul>
           </section>
         </div>
@@ -224,6 +227,23 @@
       <p class="note" style="margin-top:1.5rem">Early release (0.1.1). The installer is not code-signed, so Windows SmartScreen may warn: choose More info, then Run anyway. Google sign-in has not been fully tested, so log in with email and password on the Claude page if it fails. Windows only.</p>
     </section>
 
+    <section class="section wrap" id="community" aria-labelledby="community-title">
+      <h2 id="community-title">Used by many, <mark>built together</mark>.</h2>
+      <p class="muted lede">Download numbers come from the files attached to GitHub releases. Contributors come from the repository.</p>
+      <ul class="stats" aria-label="Project numbers">
+        <li><b id="stat-downloads">1,612</b><span>downloads of release files</span></li>
+        <li><b id="stat-release">V3.9.17</b><span>latest release</span></li>
+        <li><b id="stat-contributors">3</b><span>contributors</span></li>
+      </ul>
+      <p class="note">Counts the extension archives and Snapgent App installers downloaded from releases, as of 5 December 2026. Downloads of the automatic source code archives are not included.</p>
+      <h3 class="sub">Contributors</h3>
+      <ul class="contributors" id="contributor-list">
+        <li><a href="https://github.com/herdodp" target="_blank" rel="noopener"><img src="https://github.com/herdodp.png?size=112" alt="" width="56" height="56" loading="lazy"><span><b>herdodp</b><small>131 contributions</small></span></a></li>
+        <li><a href="https://github.com/insiderinside" target="_blank" rel="noopener"><img src="https://github.com/insiderinside.png?size=112" alt="" width="56" height="56" loading="lazy"><span><b>insiderinside</b><small>24 contributions</small></span></a></li>
+        <li><a href="https://github.com/MakdumIbrohim" target="_blank" rel="noopener"><img src="https://github.com/MakdumIbrohim.png?size=112" alt="" width="56" height="56" loading="lazy"><span><b>MakdumIbrohim</b><small>12 contributions</small></span></a></li>
+      </ul>
+    </section>
+
     <section class="band" id="install" aria-labelledby="install-title">
       <div class="wrap">
         <h2 id="install-title">From download to <mark>first command</mark>.</h2>
@@ -271,7 +291,7 @@
           <img src="assets/icon.png" alt="" width="32" height="32">
           <span>snapgent<span class="brand-v">V3</span></span>
         </a>
-        <p class="muted">Free and open source under GPL-3.0. Latest release: V3.9.9.</p>
+        <p class="muted">Free and open source under GPL-3.0. Latest release: V3.9.17.</p>
       </div>
       <ul class="footer-links">
         <li><a href="https://github.com/herdodp/snapgent-connector" target="_blank" rel="noopener">GitHub</a></li>
