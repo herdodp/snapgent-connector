@@ -344,6 +344,25 @@ html.zs-light #zs-target-menu {
 #zs-switch:hover { background: rgba(255, 255, 255, 0.11); }
 #zs-switch svg { opacity: 0.55; }
 
+/* Manual reminder: its own pill next to the start/stop switch. Deliberately not
+   inside .zs-sw-container - that switch is the Start toggle and its clicks are
+   guarded once a session is live. */
+#zs-remind {
+  flex: none; display: inline-flex; align-items: center; gap: 5px;
+  height: 32px; padding: 0 12px;
+  background: rgba(16, 185, 129, 0.14); color: #6ee7b7;
+  border: 1px solid rgba(16, 185, 129, 0.35); border-radius: 18px;
+  font-size: 12px; font-weight: 600; cursor: pointer; white-space: nowrap;
+  transition: background 0.14s ease, opacity 0.14s ease;
+}
+#zs-remind[hidden] { display: none; }
+#zs-remind:hover { background: rgba(16, 185, 129, 0.24); }
+#zs-remind:disabled { cursor: progress; opacity: 0.6; }
+#zs-remind:disabled:hover { background: rgba(16, 185, 129, 0.14); }
+#zs-remind .zs-remind-ico { font-size: 13px; line-height: 1; opacity: 0.9; }
+#zs-remind.zs-reminding .zs-remind-ico { display: inline-block; animation: zs-remind-spin 1s linear infinite; }
+@keyframes zs-remind-spin { to { transform: rotate(360deg); } }
+
 @media (max-width: 560px) {
   #zs-bar {
     flex-wrap: wrap;
@@ -367,6 +386,7 @@ html.zs-light #zs-target-menu {
     text-overflow: ellipsis;
   }
   #zs-stop { height: auto; padding: 0 12px; border-radius: 18px; }
+  #zs-remind { height: auto; padding: 0 10px; border-radius: 18px; font-size: 11px; }
   .zs-target-wrap, #zs-switch {
     max-width: 38%;
     min-width: 0;
@@ -1421,6 +1441,13 @@ html.zs-light .zs-target-wrap {
   border-color: rgba(180, 130, 10, 0.55);
 }
 html.zs-light #zs-switch:hover { background: rgba(0, 0, 0, 0.09); color: #1f2430; }
+html.zs-light #zs-remind {
+  background: rgba(5, 150, 105, 0.10); color: #047857;
+  border-color: rgba(5, 150, 105, 0.30);
+}
+html.zs-light #zs-remind:hover { background: rgba(5, 150, 105, 0.18); }
+html.zs-light #zs-remind:disabled { cursor: progress; opacity: 0.6; }
+html.zs-light #zs-remind:disabled:hover { background: rgba(5, 150, 105, 0.10); }
 html.zs-light #zs-action:disabled {
   background: rgba(0, 0, 0, 0.05); color: rgba(0, 0, 0, 0.35); border-color: rgba(0, 0, 0, 0.08);
 }

@@ -33,12 +33,13 @@ ok("cover is never repainted with a matched opaque colour",
 ok("Gemini target menu remains clickable outside the bar",
   /#zs-target-menu \{[^}]*pointer-events:\s*auto/.test(css));
 
-// ── 2. A spinner sits beside "Agent is working…" ───────────────────────────
-ok("cover markup includes the spinner before the label",
-  /<span class="zs-cover-spin"[^>]*><\/span><span class="zs-cover-main">Agent is working…<\/span>/.test(src));
-ok("cover spinner has a rotation animation",
-  /#zs-input-cover \.zs-cover-spin \{[^}]*animation: zs-cover-spin/.test(css) &&
-  /@keyframes zs-cover-spin \{ to \{ transform: rotate\(360deg\); \} \}/.test(css));
+// ── 2. A spinner sits beside the cover label ───────────────────────────────
+ok("cover markup includes the loader before the label",
+  /<span class="zs-loader"[^>]*><span class="zs-loader-inner"><\/span><\/span><span class="zs-cover-main">/.test(src));
+ok("cover loader has a running animation",
+  /\.zs-loader \{[^}]*animation: zs-loader-ring/.test(css) &&
+  /@keyframes zs-loader-ring \{/.test(css) &&
+  /\.zs-loader \.zs-loader-inner \{[^}]*animation: zs-loader-core/.test(css));
 
 // ── 3. Hide button → round blue button → restore ───────────────────────────
 ok("status card has a hide button",
@@ -80,6 +81,18 @@ ok("the placeholder comes back when the loop ends",
   /cover\.dataset\.on = "";[\s\S]{0,320}remove\("zs-cover-on"\)/.test(src));
 ok("it also comes back while the cover is scroll-hidden",
   /if \(on && scrollSuppressed\(\)\) \{[\s\S]{0,60}cover\.style\.display = "none";[\s\S]{0,320}remove\("zs-cover-on"\)/.test(src));
+
+// The manual Remind button's BEHAVIOUR lives in test-reminder.js (it executes
+// the extracted functions). These two checks only pin the wiring this file is
+// about: the pill is part of the bar and it is a sibling of the Start switch.
+ok("the bar carries the Remind pill",
+  /<button id="zs-remind"/.test(src));
+ok("the Remind pill is not nested inside the Start switch container",
+  (() => {
+    const swStart = src.indexOf('<div class="zs-sw-container">');
+    const swEnd = src.indexOf("</div>", src.indexOf("</label>", swStart));
+    return swStart > -1 && src.indexOf('<button id="zs-remind"') > swEnd;
+  })());
 
 console.log(`\n${pass} passed, ${fail} failed`);
 process.exit(fail ? 1 : 0);

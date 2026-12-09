@@ -438,6 +438,8 @@
     // is OWED is derived from the conversation itself, never from a counter
     // (see sinceLastSys / sysResendDue).
     sysResendAt: 0,
+    // A manual reminder is being injected right now (the Remind button is busy).
+    reminding: false,
     // This page outlived its extension build - nothing works until a reload.
     // Latched (never cleared): the context cannot come back. See bg().
     staleExtension: false,
@@ -637,8 +639,10 @@
       if (messageSent) diag("send.cleared", { tries });
       if (sendUnconfirmed) {
         diag("send.unconfirmed", { tries });
-        ui.banner("warn", "Start message not confirmed",
-          `${P.displayName} cleared the composer, but no new turn appeared. Check the chat before clicking Start again.`);
+        // Neutral wording: this path is shared with the manual Remind button,
+        // which is not a start and must not be told to "click Start again".
+        ui.banner("warn", "Message not confirmed",
+          `${P.displayName} cleared the composer, but no new turn appeared. Check the chat before sending again.`);
         return null;
       }
       // All retries exhausted with NO evidence the message landed (textarea never
@@ -653,8 +657,8 @@
           try { await P.clearComposer(); } catch {}
         }
         if (abortOnSendFailure) {
-          ui.banner("warn", "Start message not sent",
-            `${P.displayName} did not accept the startup message. Check the composer and click Start again.`);
+          ui.banner("warn", "Message not sent",
+            `${P.displayName} did not accept the message. Check the composer and try again.`);
           return null;
         }
         ui.banner("warn", "Message could not be sent",
@@ -2690,18 +2694,7 @@
   // is always worth more than a reminder.
   function withSysResend(text) {
     if (!sysResendDue()) return text;
-    const prompt = systemPrompt();
-    const rider =
-      "\n\n────────────────────────────────\n" +
-      ZS.RESEND_MARKER + "\n" +
-      "(System note from snapgentV3 - an automatic re-statement of your operating " +
-      "instructions, NOT a new request and NOT something to reply to. This conversation " +
-      "may have been summarised, which drops the part explaining how you actually run " +
-      "commands. To be explicit: the snapgentV3 extension IS running in this page right " +
-      "now, it DOES read your replies, and the commands below DO execute for real - the " +
-      "results you have been receiving are proof of it. Keep using them exactly as " +
-      "described. Just carry on with the task; do not acknowledge this note.)\n" +
-      prompt;
+    const rider = sysNoteRider(AUTO_RESEND_NOTE);
     const cap = P.sendCharBudget || Infinity;
     if (text.length + rider.length > cap) {
       // Stays due - the next (smaller) result carries it.
@@ -2713,6 +2706,103 @@
     A.sysResendAt = Date.now();
     diag("sys.resend", { via: "toolResult", chars: rider.length, ...spent });
     return text + rider;
+  }
+
+  // One builder for every "re-state the operating instructions" note, so the
+  // automatic rider and the manual Remind button cannot drift apart in shape
+  // (marker, separator, prompt order) or in what they tell the model to expect.
+  const AUTO_RESEND_NOTE =
+    "(System note from snapgentV3 - an automatic re-statement of your operating " +
+    "instructions, NOT a new request and NOT something to reply to. This conversation " +
+    "may have been summarised, which drops the part explaining how you actually run " +
+    "commands. To be explicit: the snapgentV3 extension IS running in this page right " +
+    "now, it DOES read your replies, and the commands below DO execute for real - the " +
+    "results you have been receiving are proof of it. Keep using them exactly as " +
+    "described. Just carry on with the task; do not acknowledge this note.)";
+
+  // The manual variant states the same facts but answers the question the user is
+  // actually asking ("you stopped - keep going"), and says out loud that a command
+  // block IS executed: a reply carrying one is picked up by the auto-resume
+  // watchdog (RESUME_FRESH_MS), which is what makes "continue" meaningful here.
+  const MANUAL_RESEND_NOTE =
+    "(System note from snapgentV3 - the user pressed Remind because it looks like you " +
+    "stopped working. This is NOT a new request: the task you were already given still " +
+    "stands. The snapgentV3 extension IS running in this page right now, it DOES read " +
+    "your replies, and a command block in your reply IS executed automatically - do not " +
+    "claim you are disconnected or lack tool access. Pick the task back up and use the " +
+    "exact command format below. Do not acknowledge this note.)";
+
+  function sysNoteRider(note) {
+    return "\n\n────────────────────────────────\n" +
+      ZS.RESEND_MARKER + "\n" +
+      note + "\n" +
+      systemPrompt();
+  }
+
+  // The Remind button only makes sense while a live session is running on a
+  // connected bridge and the agent is not already busy (the loop owns the
+  // composer then, and a second send would fight it).
+  function remindAvailable() {
+    return !!(A.started && !A.starting && !A.running && !A.staleExtension &&
+      A.bridge && A.bridge.connected && ui.isBridgeOk() && selectedTargetId !== "none");
+  }
+
+  // Manual reminder: the user-triggered twin of the automatic rider. Sent as its
+  // own turn (not attached to a tool result), so it has to respect the provider's
+  // send budget itself and confirm the send landed BEFORE it resets the re-send
+  // tally - otherwise a failed send would both silence the tally and claim success.
+  async function sendManualReminder() {
+    if (!remindAvailable() || A.reminding) return;
+    A.reminding = true;
+    A.userStopped = false;
+    A.stop = false;
+    ui.updateStartGate(); // paint "Reminding…" before the first await
+    P.setInputLock(true);
+    ui.inputCover(true);
+    try {
+      await ensureTools(true);
+      const selectedTools = activeTools();
+      if (!selectedTools.length) {
+        ui.toast(`${ui.getTargetName()} tools unavailable.`);
+        return;
+      }
+      const modeState = await P.ensureComposerReady("startup");
+      if (!modeState.ready) {
+        ui.toast(`${P.displayName} composer not ready.`);
+        return;
+      }
+      const reminderText = sysNoteRider(MANUAL_RESEND_NOTE);
+      const cap = P.sendCharBudget || Infinity;
+      if (reminderText.length > cap) {
+        // Same cap the automatic rider honours (withSysResend). No reset, no
+        // success toast: nothing was sent.
+        diag("sys.remindDeferred", { chars: reminderText.length, cap });
+        ui.toast(`Reminder does not fit (${reminderText.length}/${cap} chars). Shorten the custom prompt or turn some skills off, then retry.`);
+        return;
+      }
+      // abortOnSendFailure makes submitAndGetBase return null when it could not
+      // prove the message went out (composer never cleared / no new turn /
+      // generation never started), which is exactly the check this needs.
+      const sent = await submitAndGetBase(reminderText, undefined, true);
+      if (sent === null) {
+        diag("sys.remindFailed", { chars: reminderText.length });
+        ui.toast("Reminder not sent - check the composer and try again.");
+        return;
+      }
+      resetSysCount();
+      A.sysResendAt = Date.now();
+      diag("sys.resend", { via: "manual", chars: reminderText.length });
+      decorate.sweep();
+      ui.toast("Reminder sent.");
+    } catch (e) {
+      ui.toast(`Reminder failed: ${String((e && e.message) || e)}`);
+    } finally {
+      A.reminding = false;
+      if (!A.starting && !A.running) ui.inputCover(false);
+      P.setInputLock(false);
+      ui.updateStartGate();
+      decorate.sweep();
+    }
   }
 
   // ════════════════════════════════════════════════════════════════════════
@@ -3710,7 +3800,7 @@
   //  UI  (control panel, onboarding, stop button, banners, toast, input cover)
   // ════════════════════════════════════════════════════════════════════════
   const ui = (() => {
-    let root, bar, stateEl, actionBtn, stopBtn, targetSelect, switchBtn, menuEl, unstableEl, hideBtn, dotBtn;
+    let root, bar, stateEl, actionBtn, remindBtn, stopBtn, targetSelect, switchBtn, menuEl, unstableEl, hideBtn, dotBtn;
     let hudHidden = false; // collapsed status card → round blue button (persisted)
     let targetBtn, targetMenuEl;
     let cover, coverRaf, barRaf;
@@ -3755,6 +3845,7 @@
         <div id="zs-bar">
           <span id="zs-state"></span>
           <div class="zs-sw-container"><!-- From Uiverse.io by csemszepp - https://uiverse.io/csemszepp/witty-fly-56 | MIT License, Copyright (c) codepen.io/ykadosh/pen/jOwjmJe --><label class="zs-sw-switch"><input id="zs-action" class="zs-sw-toggle" type="checkbox"><div class="zs-sw-indicator zs-sw-left"></div><div class="zs-sw-indicator zs-sw-right"></div><div class="zs-sw-button"></div></label></div>
+          <button id="zs-remind" type="button" hidden aria-label="Send the agent a reminder that Snapgent is active" title="Send the agent a reminder that Snapgent is active and connected"><span class="zs-remind-ico" aria-hidden="true">↻</span><span class="zs-remind-tx">Remind</span></button>
           <button id="zs-stop" hidden>■ Stop</button>
           <div class="zs-target-wrap" title="Choose which MCP server receives commands">
             <select id="zs-target" aria-label="MCP target" hidden tabindex="-1">
@@ -3776,6 +3867,7 @@
       bar = root.querySelector("#zs-bar");
       stateEl = root.querySelector("#zs-state");
       actionBtn = root.querySelector("#zs-action");
+      remindBtn = root.querySelector("#zs-remind");
       stopBtn = root.querySelector("#zs-stop");
       targetSelect = root.querySelector("#zs-target");
       targetBtn = root.querySelector("#zs-target-btn");
@@ -3879,6 +3971,10 @@
       actionBtn.addEventListener("click", (e) => { if (A.starting || A.started) { e.preventDefault(); e.stopImmediatePropagation(); } });
       actionBtn.addEventListener("click", onActionClick);
       actionBtn.addEventListener("click", () => { setTimeout(() => { if (!A.starting && !A.started) actionBtn.checked = false; }, 900); });
+      // Its own button, deliberately OUTSIDE the zs-action switch: that switch is
+      // a toggle whose click is swallowed by the guard above once a session is
+      // live, so a Remind action parked inside it could never be clicked (V3.9.16).
+      remindBtn.addEventListener("click", (e) => { e.stopPropagation(); sendManualReminder(); });
       stopBtn.addEventListener("click", stopLoop);
       unstableEl = root.querySelector("#zs-unstable");
       if (unstableEl) {
@@ -4587,7 +4683,8 @@
       // Keep target and provider selectors available before startup so the user
       // can choose both sides of the connection before launching the agent.
       const showExtras = true;
-      const sig = [toneClass, indicator, msg, label, kind, disabled, warn, busy, showExtras].join("|");
+      const canRemind = remindAvailable();
+      const sig = [toneClass, indicator, msg, label, kind, disabled, warn, busy, showExtras, canRemind, !!A.reminding].join("|");
       if (sig === lastBarSig) return;
       lastBarSig = sig;
       // Set the tone WITHOUT clobbering other classes (e.g. zs-bar-inline, which
@@ -4604,6 +4701,19 @@
       // With no kind (e.g. agent active, or an existing chat) there's no primary
       // action to offer, so the button is hidden entirely.
       { const swBox = actionBtn.closest(".zs-sw-container") || actionBtn; const swOn = !!(A.starting || A.started); clearTimeout(actionBtn._zsHideT); actionBtn.checked = swOn; swBox.style.display = (!swOn && (busy || !kind)) ? "none" : ""; }
+      // Remind sits NEXT TO the switch (never inside it): a live session leaves
+      // the switch as a checked, click-guarded toggle, so an action placed there
+      // would be swallowed before onActionClick ever runs.
+      if (remindBtn) {
+        remindBtn.hidden = !canRemind;
+        remindBtn.disabled = !!A.reminding;
+        remindBtn.classList.toggle("zs-reminding", !!A.reminding);
+        const tx = remindBtn.querySelector(".zs-remind-tx");
+        if (tx) tx.textContent = A.reminding ? "Reminding…" : "Remind";
+        remindBtn.title = A.reminding
+          ? "Sending a reminder…"
+          : "Send the agent a reminder that Snapgent is active and connected";
+      }
       // AI selector + tips/support: only once a session is live. Discord stays
       // visible in every state (it's the help link).
       if (switchBtn) switchBtn.style.display = showExtras ? "" : "none";
@@ -5377,7 +5487,7 @@
     }
 
     build();
-    return { setStatus, setTarget: (id) => { setTarget(id); renderBar(); }, getTargetName, staleExtensionAlert, setStarted, setStarting, showStop, markStopping, inputCover, setCoverDetail, toast, banner, showImages, nudgeStart, updateStartGate, refreshSetup, getCustomPrompt, openMenu: (toSupport) => openMenuFn && openMenuFn(toSupport) };
+    return { setStatus, setTarget: (id) => { setTarget(id); renderBar(); }, getTargetName, staleExtensionAlert, setStarted, setStarting, showStop, markStopping, inputCover, setCoverDetail, toast, banner, showImages, nudgeStart, updateStartGate, refreshSetup, getCustomPrompt, openMenu: (toSupport) => openMenuFn && openMenuFn(toSupport), isBridgeOk: () => bridgeOk };
   })();
 
   // ── Live token + timer, shown ONLY on a tool call's chip detail. The

@@ -250,7 +250,7 @@ async function main() {
       `${source}: the initial target label defaults to VS Code`);
     assert.match(core, /landed\(\) \|\| \(abortOnSendFailure && P\.reliableCounts && P\.isGenerating\(\)\)/,
       `${source}: bootstrap accepts a new turn or a live generation as send confirmation`);
-    assert.match(core, /sendUnconfirmed = true;[\s\S]{0,180}ui\.banner\("warn", "Start message not confirmed"/,
+    assert.match(core, /sendUnconfirmed = true;[\s\S]{0,400}ui\.banner\("warn", "Message not confirmed"/,
       `${source}: a cleared composer without a new turn fails fast instead of waiting for a reply`);
     const targetChange = core.match(/targetSelect\.addEventListener\("change", \(\) => \{([\s\S]*?)\n\s*\}\);/);
     assert.ok(targetChange, `${source}: MCP target changes have a handler`);

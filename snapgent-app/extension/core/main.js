@@ -440,8 +440,10 @@
       if (messageSent) diag("send.cleared", { tries });
       if (sendUnconfirmed) {
         diag("send.unconfirmed", { tries });
-        ui.banner("warn", "Start message not confirmed",
-          `${P.displayName} cleared the composer, but no new turn appeared. Check the chat before clicking Start again.`);
+        // Neutral wording: this path is shared with the manual Remind button,
+        // which is not a start and must not be told to "click Start again".
+        ui.banner("warn", "Message not confirmed",
+          `${P.displayName} cleared the composer, but no new turn appeared. Check the chat before sending again.`);
         return null;
       }
       // All retries exhausted with NO evidence the message landed (textarea never
