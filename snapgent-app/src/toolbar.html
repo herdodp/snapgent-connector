@@ -2,8 +2,9 @@
 <html lang="en">
 <head>
 <meta charset="utf-8">
-<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'self'">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'self' 'unsafe-inline'; script-src 'self'">
 <title>Snapgent</title>
+<link rel="stylesheet" href="../node_modules/@xterm/xterm/css/xterm.css">
 <style>
   :root { color-scheme: light dark; --bg:#f4f4f5; --fg:#18181b; --bd:#d4d4d8; --ac:#facc15; }
   @media (prefers-color-scheme: dark) { :root { --bg:#18181b; --fg:#e4e4e7; --bd:#3f3f46; } }
@@ -11,10 +12,12 @@
   html, body { margin:0; height:100%; background:var(--bg); color:var(--fg); font:13px system-ui, sans-serif; overflow:hidden; }
   #bar { display:flex; gap:6px; align-items:center; height:44px; padding:0 8px; border-bottom:1px solid var(--bd); }
   button { background:transparent; color:inherit; border:1px solid var(--bd); border-radius:6px; padding:5px 9px; cursor:pointer; }
-  button:hover { border-color:var(--ac); }
-  #url { flex:1; min-width:80px; background:transparent; color:inherit; border:1px solid var(--bd); border-radius:6px; padding:6px 9px; }
-  #url:focus { outline:none; border-color:var(--ac); }
+  button:hover:not(:disabled) { border-color:var(--ac); }
+  button:disabled { opacity:.45; cursor:default; }
+  button.active { border-color:var(--ac); color:var(--ac); }
+  select { background:var(--bg); color:inherit; border:1px solid var(--bd); border-radius:6px; padding:5px 8px; max-width:150px; }
   #ws { max-width:220px; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+  .spacer { flex:1; }
   #panel { position:fixed; top:44px; right:0; width:360px; max-height:420px; overflow:auto; background:var(--bg);
            border:1px solid var(--bd); border-radius:0 0 0 8px; display:none; z-index:10; }
   #panel.open { display:block; }
@@ -23,21 +26,102 @@
   #panel .item:hover { background:rgba(250,204,21,.15); }
   #panel .t { font-weight:600; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
   #panel .u { opacity:.65; font-size:11px; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+  #term { position:fixed; left:0; right:0; bottom:0; height:240px; max-height:45vh; background:#09090b; color:#e4e4e7;
+          border-top:1px solid var(--bd); display:none; flex-direction:column; font-family:ui-monospace, SFMono-Regular, Menlo, monospace; font-size:12px; }
+  #term.open { display:flex; }
+  #term-head { display:flex; align-items:center; gap:6px; padding:4px 8px; border-bottom:1px solid #27272a; background:#18181b; }
+  #term-cwd { flex:1; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; color:#a1a1aa; font-size:11px; }
+  #term-head button { padding:2px 8px; font-size:11px; border-color:#3f3f46; color:#e4e4e7; }
+  #settings-page { position:fixed; top:44px; left:0; right:0; bottom:0; background:var(--bg); overflow:auto; padding:24px; display:none; z-index:20; }
+  #settings-page.open { display:block; }
+  .settings-card { max-width:680px; margin:0 auto; border:1px solid var(--bd); border-radius:10px; padding:18px; }
+  .settings-head { display:flex; justify-content:space-between; align-items:center; margin-bottom:14px; }
+  .settings-head h2 { margin:0; font-size:16px; }
+  .settings-form { display:flex; gap:8px; margin-bottom:16px; }
+  .settings-form input { background:transparent; color:inherit; border:1px solid var(--bd); border-radius:6px; padding:6px 9px; }
+  #new-prof-name { width:200px; }
+  #new-prof-url { flex:1; }
+  #settings-prof-list { display:flex; flex-direction:column; gap:8px; }
+  .prof-row { display:flex; align-items:center; gap:10px; padding:10px 12px; border:1px solid var(--bd); border-radius:8px; }
+  .prof-row .info { flex:1; min-width:0; }
+  .prof-row .name { font-weight:600; }
+  .prof-row .url { font-size:11px; opacity:.65; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+  #sidebar { position:fixed; top:44px; right:0; width:380px; bottom:0; background:var(--bg); border-left:1px solid var(--bd);
+             display:none; flex-direction:column; z-index:5; }
+  #sidebar.open { display:flex; }
+  #sidebar-resizer { position:absolute; left:-3px; top:0; bottom:0; width:6px; cursor:col-resize; z-index:10; }
+  #sidebar-resizer:hover, #sidebar-resizer.dragging { background:var(--ac); opacity:.6; }
+  #sidebar-tabs { display:flex; align-items:center; gap:4px; padding:4px 6px; border-bottom:1px solid var(--bd); height:36px; position:relative; }
+  #tab-strip { display:flex; align-items:center; gap:4px; flex:1; overflow-x:auto; min-width:0; }
+  .dyn-tab { display:flex; align-items:center; gap:5px; padding:3px 8px; font-size:12px; border:1px solid var(--bd); border-radius:6px; cursor:pointer; white-space:nowrap; }
+  .dyn-tab.active { border-color:var(--ac); color:var(--ac); font-weight:600; }
+  .dyn-tab .close-x { opacity:.6; font-size:11px; padding:0 2px; }
+  .dyn-tab .close-x:hover { opacity:1; color:#ef4444; }
+  #add-tab-btn { padding:3px 8px; font-size:13px; font-weight:700; }
+  #add-tab-menu { position:absolute; top:36px; right:28px; background:var(--bg); border:1px solid var(--bd); border-radius:8px; padding:4px; display:none; flex-direction:column; gap:2px; z-index:30; min-width:130px; box-shadow:0 6px 20px rgba(0,0,0,.35); }
+  #add-tab-menu.open { display:flex; }
+  #add-tab-menu button { text-align:left; border:none; padding:6px 10px; font-size:12px; }
+  #add-tab-menu button:hover { background:rgba(250,204,21,.15); }
+  #sidebar-panes { flex:1; min-height:0; display:flex; flex-direction:column; }
+  .tab-pane { flex:1; min-height:0; display:none; flex-direction:column; }
+  .tab-pane.active { display:flex; }
+  #files-bar { display:flex; align-items:center; gap:6px; padding:5px 8px; border-bottom:1px solid var(--bd); font-size:11px; }
+  #files-bar span { flex:1; opacity:.7; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+  #files-bar button { padding:2px 7px; font-size:11px; }
+  .file-list { flex:1; overflow:auto; padding:4px 0; font-size:12px; }
+  .file-row { padding:3px 8px; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
+  .file-row.dir { opacity:.7; font-weight:600; }
+  .term-head { display:flex; align-items:center; gap:6px; padding:4px 8px; border-bottom:1px solid var(--bd); font-size:11px; }
+  .term-cwd { flex:1; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; opacity:.7; }
+  .term-head button { padding:2px 7px; font-size:11px; }
+  .xterm-box { flex:1; min-height:0; padding:4px 6px; overflow:hidden; background:#09090b; }
+  .preview-bar { display:flex; align-items:center; gap:6px; padding:5px 8px; border-bottom:1px solid var(--bd); height:36px; }
+  .preview-url { flex:1; min-width:60px; background:transparent; color:inherit; border:1px solid var(--bd); border-radius:6px; padding:3px 8px; font-size:12px; }
+  .preview-bar button { padding:3px 8px; font-size:11px; }
 </style>
 </head>
 <body>
 <div id="bar">
-  <button id="back" title="Back">&#8592;</button>
-  <button id="fwd" title="Forward">&#8594;</button>
-  <button id="reload" title="Reload">&#8635;</button>
-  <input id="url" type="text" spellcheck="false" placeholder="https://claude.ai/">
+  <select id="profile-select" title="Switch browser profile"></select>
   <button id="ws" title="Choose the project folder the agent works in">Folder: none</button>
-  <button id="hist" title="History">History</button>
+  <div class="spacer"></div>
+  <button id="files-btn" title="Toggle right sidebar">Sidebar</button>
+  <button id="settings-btn" title="Manage browser profiles">Settings</button>
+</div>
+<div id="sidebar">
+  <div id="sidebar-resizer" title="Drag to resize sidebar"></div>
+  <div id="sidebar-tabs">
+    <div id="tab-strip"></div>
+    <button id="add-tab-btn" title="New sidebar tab">+</button>
+    <button id="sidebar-close" title="Close sidebar">&#10005;</button>
+    <div id="add-tab-menu">
+      <button data-new-type="files">+ Files</button>
+      <button data-new-type="terminal">+ Terminal</button>
+      <button data-new-type="browser">+ Browser</button>
+    </div>
+  </div>
+  <div id="sidebar-panes"></div>
+</div>
+<div id="settings-page">
+  <div class="settings-card">
+    <div class="settings-head">
+      <h2>Browser Profiles</h2>
+      <button id="settings-close">Back to Browser</button>
+    </div>
+    <div class="settings-form">
+      <input id="new-prof-name" type="text" placeholder="Profile name (e.g. Claude A, Gemini B)">
+      <input id="new-prof-url" type="text" placeholder="https://claude.ai/" value="https://claude.ai/">
+      <button id="add-prof-btn">+ Add Profile</button>
+    </div>
+    <div id="settings-prof-list"></div>
+  </div>
 </div>
 <div id="panel">
   <div class="head"><b>History</b><button id="clear">Clear</button></div>
   <div id="list"></div>
 </div>
+<script src="../node_modules/@xterm/xterm/lib/xterm.js"></script>
+<script src="../node_modules/@xterm/addon-fit/lib/addon-fit.js"></script>
 <script src="toolbar.js"></script>
 </body>
 </html>
