@@ -2,9 +2,11 @@
 // Snapgent standalone app - main process.
 // The bridge is built in: BridgeCore talks MCP over stdio to the app's own child
 // process (vscode_mcp.exe). No port, no WebSocket, nothing outside the app can connect.
-const { app, BrowserWindow, BrowserView, ipcMain, dialog, session } = require("electron");
+const { app, BrowserWindow, BrowserView, ipcMain, dialog, session, Menu } = require("electron");
 const path = require("path");
 const fs = require("fs");
+const os = require("os");
+const { spawn } = require("child_process");
 const { BridgeCore, VERSION } = require("./bridge-core");
 
 const START_URL = "https://claude.ai/";
@@ -17,6 +19,14 @@ app.commandLine.appendSwitch("disable-background-timer-throttling");
 
 let win = null;
 let view = null; // the AI site
+const previewViews = new Map(); // tabId -> BrowserView
+let settingsOpen = false;
+let sidebarOpen = false;
+let activeSidebarTabId = null;
+let activeSidebarTabType = null; // "files" | "terminal" | "browser"
+let sidebarWidth = 380;
+const termProcs = new Map(); // tabId -> ChildProcess
+let termCwd = "";
 
 // ---------------------------------------------------------------- data dir
 const DATA_DIR = path.join(app.getPath("userData"), "snapgent-data");
@@ -36,6 +46,11 @@ function writeJson(file, value) {
 let store = readJson(STORE_FILE, {});
 let history = readJson(HISTORY_FILE, []);
 let workspace = store.__workspace || "";
+if (!Array.isArray(store.__profiles) || !store.__profiles.length) {
+  store.__profiles = [{ id: "default", name: "Default", url: START_URL }];
+}
+let profiles = store.__profiles;
+let activeProfileId = profiles.some((p) => p.id === store.__activeProfileId) ? store.__activeProfileId : profiles[0].id;
 
 // ---------------------------------------------------------------- built-in bridge
 function binPath(name) {
@@ -44,9 +59,24 @@ function binPath(name) {
   return fs.existsSync(packaged) ? packaged : dev;
 }
 
+function pythonCommand() {
+  if (process.env.PYTHON) return process.env.PYTHON;
+  for (const p of ["/opt/homebrew/bin/python3", "/usr/local/bin/python3", "/usr/bin/python3"]) {
+    if (fs.existsSync(p)) return p;
+  }
+  return "python3";
+}
+
 function mcpConfig() {
+  const exe = binPath("vscode_mcp.exe");
+  if (process.platform === "win32" && fs.existsSync(exe)) {
+    return {
+      vscode: { command: exe, args: [], env: { ZS_WORKSPACE: workspace }, cwd: workspace || DATA_DIR },
+    };
+  }
+  const pyScript = path.join(__dirname, "..", "mcp", "vscode_mcp.py");
   return {
-    vscode: { command: binPath("vscode_mcp.exe"), args: [], env: { ZS_WORKSPACE: workspace }, cwd: workspace || DATA_DIR },
+    vscode: { command: pythonCommand(), args: [pyScript], env: { ZS_WORKSPACE: workspace }, cwd: workspace || DATA_DIR },
   };
 }
 
@@ -171,26 +201,282 @@ ipcMain.handle("app:pick-workspace", async () => {
   const r = await dialog.showOpenDialog(win, { properties: ["openDirectory"], title: "Choose the project folder" });
   if (r.canceled || !r.filePaths[0]) return workspace;
   workspace = r.filePaths[0];
+  termCwd = workspace;
+  sidebarOpen = true;
   store.__workspace = workspace; writeJson(STORE_FILE, store);
   core.restart(mcpConfig());
+  layout();
   win.webContents.send("app:workspace", workspace);
+  win.webContents.send("term:cwd", termCwd);
   return workspace;
+});
+
+const IGNORED_DIRS = new Set([".git", "node_modules", "dist", "build", ".next", "__pycache__", ".venv", "venv"]);
+
+function collectFiles(base, root, out, depth) {
+  if (depth > 4 || out.length >= 500) return;
+  let entries;
+  try { entries = fs.readdirSync(base, { withFileTypes: true }); } catch { return; }
+  entries.sort((a, b) => {
+    if (a.isDirectory() !== b.isDirectory()) return a.isDirectory() ? -1 : 1;
+    return a.name.localeCompare(b.name);
+  });
+  for (const ent of entries) {
+    if (IGNORED_DIRS.has(ent.name)) continue;
+    const full = path.join(base, ent.name);
+    const rel = path.relative(root, full).replace(/\\/g, "/");
+    const isDir = ent.isDirectory();
+    out.push({ path: rel, name: ent.name, depth, isDir });
+    if (isDir) collectFiles(full, root, out, depth + 1);
+  }
+}
+
+ipcMain.handle("app:list-files", () => {
+  if (!workspace || !fs.existsSync(workspace)) return [];
+  const out = [];
+  collectFiles(workspace, workspace, out, 0);
+  return out;
+});
+
+ipcMain.handle("app:toggle-sidebar", () => {
+  sidebarOpen = !sidebarOpen;
+  layout();
+  return sidebarOpen;
+});
+
+ipcMain.handle("app:set-sidebar-width", (_e, width) => {
+  const [w] = win ? win.getContentSize() : [1280];
+  const maxW = Math.max(260, Math.floor(w * 0.75));
+  sidebarWidth = Math.max(240, Math.min(maxW, Math.round(Number(width) || 380)));
+  layout();
+  return sidebarWidth;
+});
+
+ipcMain.handle("app:set-active-sidebar-tab", (_e, tabId, type) => {
+  sidebarOpen = true;
+  activeSidebarTabId = tabId || null;
+  activeSidebarTabType = type || null;
+  if (type === "terminal" && tabId && !termProcs.has(tabId)) startPty(tabId);
+  if (type === "browser" && tabId && !previewViews.has(tabId)) ensurePreviewView(tabId, "http://localhost:3000");
+  layout();
+  return { open: sidebarOpen, tabId: activeSidebarTabId, type: activeSidebarTabType };
+});
+
+function ensurePreviewView(tabId, initialUrl) {
+  if (!win || previewViews.has(tabId)) return;
+  const pv = new BrowserView({
+    webPreferences: {
+      contextIsolation: true,
+      nodeIntegration: false,
+      sandbox: true,
+    },
+  });
+  previewViews.set(tabId, pv);
+  win.addBrowserView(pv);
+  pv.webContents.on("did-navigate", (_e, url) => {
+    if (win && !url.startsWith("data:")) win.webContents.send("app:preview-url", { tabId, url });
+  });
+  pv.webContents.on("did-fail-load", (_e, errorCode, errorDesc, validatedURL) => {
+    if (errorCode === -3) return;
+    const html = `<!doctype html><html><body style="margin:0;padding:20px;background:#09090b;color:#e4e4e7;font:13px system-ui,sans-serif;">
+      <h3 style="margin:0 0 8px;color:#facc15;">Cannot load page</h3>
+      <div style="opacity:.8;word-break:break-all;">${String(validatedURL || "").replace(/</g, "&lt;")}</div>
+      <div style="margin-top:8px;opacity:.6;font-size:12px;">${String(errorDesc || "")} (${errorCode})</div>
+    </body></html>`;
+    pv.webContents.loadURL("data:text/html;charset=utf-8," + encodeURIComponent(html));
+  });
+  pv.webContents.loadURL(initialUrl || "http://localhost:3000");
+}
+
+ipcMain.handle("app:preview-navigate", (_e, tabId, url) => {
+  const raw = String(url || "").trim();
+  if (!raw || !tabId) return "";
+  const target = /^https?:\/\//i.test(raw)
+    ? raw
+    : /^(localhost|127\.0\.0\.1)(:|\/|$)/i.test(raw)
+      ? `http://${raw}`
+      : `https://${raw}`;
+  if (!previewViews.has(tabId)) ensurePreviewView(tabId, target);
+  else previewViews.get(tabId).webContents.loadURL(target);
+  layout();
+  return target;
+});
+
+ipcMain.handle("app:preview-reload", (_e, tabId) => {
+  const pv = previewViews.get(tabId);
+  if (pv) pv.webContents.reload();
+});
+
+ipcMain.handle("app:preview-close", (_e, tabId) => {
+  const pv = previewViews.get(tabId);
+  if (pv) {
+    try { if (win) win.removeBrowserView(pv); } catch {}
+    try { pv.webContents.destroy(); } catch {}
+    previewViews.delete(tabId);
+  }
+  return true;
+});
+
+// ---------------------------------------------------------------- in-app terminal
+function getTermCwd() {
+  if (termCwd && fs.existsSync(termCwd)) return termCwd;
+  if (workspace && fs.existsSync(workspace)) { termCwd = workspace; return termCwd; }
+  termCwd = os.homedir();
+  return termCwd;
+}
+
+function sendTerm(channel, payload) {
+  if (win && !win.isDestroyed()) win.webContents.send(channel, payload);
+}
+
+function startPty(tabId) {
+  const old = termProcs.get(tabId);
+  if (old && !old.killed) {
+    try { old.kill(); } catch {}
+  }
+  const cwd = getTermCwd();
+  sendTerm("term:cwd", cwd);
+
+  if (process.platform === "win32") {
+    const child = spawn("cmd.exe", [], { cwd, env: process.env });
+    termProcs.set(tabId, child);
+    child.stdout.on("data", (d) => sendTerm("term:data", { tabId, data: d.toString("utf-8") }));
+    child.stderr.on("data", (d) => sendTerm("term:data", { tabId, data: d.toString("utf-8") }));
+    child.on("close", () => { if (termProcs.get(tabId) === child) termProcs.delete(tabId); });
+    return;
+  }
+
+  const helper = path.join(__dirname, "pty_helper.py");
+  const child = spawn(pythonCommand(), ["-u", helper], { cwd, env: process.env });
+  termProcs.set(tabId, child);
+  child.stdout.on("data", (d) => sendTerm("term:data", { tabId, data: d.toString("utf-8") }));
+  child.stderr.on("data", (d) => sendTerm("term:data", { tabId, data: d.toString("utf-8") }));
+  child.on("close", () => { if (termProcs.get(tabId) === child) termProcs.delete(tabId); });
+}
+
+ipcMain.handle("app:term-cwd", () => getTermCwd());
+
+ipcMain.handle("app:term-restart", (_e, tabId) => {
+  if (tabId) startPty(tabId);
+  return true;
+});
+
+ipcMain.handle("app:term-close", (_e, tabId) => {
+  const proc = termProcs.get(tabId);
+  if (proc && !proc.killed) {
+    try { proc.kill(); } catch {}
+  }
+  termProcs.delete(tabId);
+  return true;
+});
+
+ipcMain.handle("app:term-write", (_e, tabId, data) => {
+  if (!tabId) return false;
+  if (!termProcs.has(tabId)) startPty(tabId);
+  const proc = termProcs.get(tabId);
+  if (!proc || !proc.stdin.writable) return false;
+  if (process.platform === "win32") {
+    proc.stdin.write(String(data || ""));
+  } else {
+    proc.stdin.write(JSON.stringify({ t: "d", d: String(data || "") }) + "\n");
+  }
+  return true;
+});
+
+ipcMain.handle("app:term-resize", (_e, tabId, cols, rows) => {
+  const proc = termProcs.get(tabId);
+  if (!proc || proc.killed || process.platform === "win32") return false;
+  if (proc.stdin.writable) {
+    proc.stdin.write(JSON.stringify({ t: "r", c: cols, r: rows }) + "\n");
+  }
+  return true;
+});
+
+// ---------------------------------------------------------------- profiles
+function getActiveProfile() {
+  return profiles.find((p) => p.id === activeProfileId) || profiles[0];
+}
+
+function saveProfiles() {
+  store.__profiles = profiles;
+  store.__activeProfileId = activeProfileId;
+  writeJson(STORE_FILE, store);
+}
+
+ipcMain.handle("app:get-profiles", () => ({ profiles, activeProfileId }));
+
+ipcMain.handle("app:switch-profile", (_e, profileId) => {
+  const target = profiles.find((p) => p.id === profileId);
+  if (!target) return { profiles, activeProfileId };
+  activeProfileId = target.id;
+  saveProfiles();
+  mountProfileView(target);
+  return { profiles, activeProfileId };
+});
+
+ipcMain.handle("app:add-profile", (_e, name, url) => {
+  const cleanName = String(name || "").trim();
+  const cleanUrl = String(url || "").trim() || START_URL;
+  if (!cleanName) return { profiles, activeProfileId };
+  const base = cleanName.toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-|-$/g, "") || "profile";
+  let id = base;
+  let idx = 2;
+  while (profiles.some((p) => p.id === id)) {
+    id = `${base}-${idx++}`;
+  }
+  profiles.push({ id, name: cleanName, url: /^https?:\/\//i.test(cleanUrl) ? cleanUrl : `https://${cleanUrl}` });
+  saveProfiles();
+  return { profiles, activeProfileId };
+});
+
+ipcMain.handle("app:delete-profile", (_e, profileId) => {
+  if (profiles.length <= 1) return { profiles, activeProfileId };
+  profiles = profiles.filter((p) => p.id !== profileId);
+  if (activeProfileId === profileId) {
+    activeProfileId = profiles[0].id;
+    mountProfileView(profiles[0]);
+  }
+  saveProfiles();
+  return { profiles, activeProfileId };
+});
+
+ipcMain.handle("app:set-settings-open", (_e, open) => {
+  settingsOpen = Boolean(open);
+  layout();
+  return settingsOpen;
 });
 
 // ---------------------------------------------------------------- window
 function layout() {
   if (!win || !view) return;
+  if (settingsOpen) {
+    view.setBounds({ x: 0, y: 0, width: 0, height: 0 });
+    for (const pv of previewViews.values()) pv.setBounds({ x: 0, y: 0, width: 0, height: 0 });
+    return;
+  }
   const [w, h] = win.getContentSize();
-  view.setBounds({ x: 0, y: TOP_BAR_H, width: w, height: Math.max(0, h - TOP_BAR_H) });
+  const right = sidebarOpen ? Math.min(sidebarWidth, Math.floor(w * 0.75)) : 0;
+  view.setBounds({ x: 0, y: TOP_BAR_H, width: Math.max(0, w - right), height: Math.max(0, h - TOP_BAR_H) });
+  for (const [tabId, pv] of previewViews.entries()) {
+    if (sidebarOpen && activeSidebarTabType === "browser" && activeSidebarTabId === tabId) {
+      const topOffset = TOP_BAR_H + 72;
+      pv.setBounds({ x: Math.max(0, w - right), y: topOffset, width: right, height: Math.max(0, h - topOffset) });
+      try { win.setTopBrowserView(pv); } catch {}
+    } else {
+      pv.setBounds({ x: 0, y: 0, width: 0, height: 0 });
+    }
+  }
 }
 
-function createWindow() {
-  win = new BrowserWindow({
-    width: 1280, height: 860, title: "Snapgent",
-    webPreferences: { preload: path.join(__dirname, "toolbar-preload.js"), contextIsolation: true, nodeIntegration: false, backgroundThrottling: false },
-  });
-  win.loadFile(path.join(__dirname, "toolbar.html"));
+function mountProfileView(profile) {
+  if (!win) return;
+  if (view) {
+    try { win.removeBrowserView(view); } catch {}
+    try { view.webContents.destroy(); } catch {}
+    view = null;
+  }
 
+  const partition = `persist:profile-${profile.id}`;
   view = new BrowserView({
     webPreferences: {
       preload: path.join(__dirname, "preload.js"),
@@ -198,17 +484,16 @@ function createWindow() {
       nodeIntegration: false,
       sandbox: false,
       backgroundThrottling: false,
-      partition: "persist:snapgent", // dedicated profile: logins stay inside the app
+      partition, // isolated session per profile
     },
   });
-  win.setBrowserView(view);
+  win.addBrowserView(view);
   layout();
-  win.on("resize", layout);
-  win.on("closed", () => { win = null; view = null; });
 
   view.webContents.on("did-navigate", (_e, url) => {
     addHistory(url, view.webContents.getTitle());
-    store.__lastUrl = url; writeJson(STORE_FILE, store);
+    profile.lastUrl = url;
+    saveProfiles();
     if (win) win.webContents.send("app:url", url);
   });
   view.webContents.on("did-navigate-in-page", (_e, url) => { if (win) win.webContents.send("app:url", url); });
@@ -222,7 +507,7 @@ function createWindow() {
         action: "allow",
         overrideBrowserWindowOptions: {
           width: 500, height: 680, parent: win, title: "Sign in",
-          webPreferences: { partition: "persist:snapgent", contextIsolation: true, nodeIntegration: false },
+          webPreferences: { partition, contextIsolation: true, nodeIntegration: false },
         },
       };
     }
@@ -233,20 +518,106 @@ function createWindow() {
   // Google refuses sign-in from embedded browsers that announce "Electron" in the user agent.
   const ua = view.webContents.getUserAgent().replace(/\sElectron\/\S+/, "").replace(/\ssnapgent-app\/\S+/, "");
   view.webContents.setUserAgent(ua);
-  session.fromPartition("persist:snapgent").setUserAgent(ua);
+  session.fromPartition(partition).setUserAgent(ua);
 
-  let startUrl = START_URL;
+  let startUrl = profile.url || START_URL;
   try {
-    const u = new URL(store.__lastUrl || "");
+    const u = new URL(profile.lastUrl || "");
     if (u.protocol === "https:" && PROVIDER_HOSTS.has(u.hostname)) startUrl = u.href;
   } catch {}
   view.webContents.loadURL(startUrl);
 }
 
+function createWindow() {
+  win = new BrowserWindow({
+    width: 1280, height: 860, title: "Snapgent",
+    webPreferences: { preload: path.join(__dirname, "toolbar-preload.js"), contextIsolation: true, nodeIntegration: false, backgroundThrottling: false },
+  });
+  win.loadFile(path.join(__dirname, "toolbar.html"));
+  win.on("resize", layout);
+  win.on("closed", () => { win = null; view = null; previewViews.clear(); });
+
+  mountProfileView(getActiveProfile());
+}
+
+function buildAppMenu() {
+  const navTo = (url) => { if (view) view.webContents.loadURL(url); };
+  const send = (ch, arg) => { if (win && !win.isDestroyed()) win.webContents.send(ch, arg); };
+  const template = [
+    ...(process.platform === "darwin" ? [{
+      label: app.name,
+      submenu: [
+        { role: "about" },
+        { type: "separator" },
+        { label: "Settings...", accelerator: "CmdOrCtrl+,", click: () => send("app:toggle-settings") },
+        { type: "separator" },
+        { role: "hide" },
+        { role: "hideOthers" },
+        { role: "unhide" },
+        { type: "separator" },
+        { role: "quit" },
+      ],
+    }] : []),
+    {
+      label: "File",
+      submenu: [
+        { label: "Open Project Folder...", accelerator: "CmdOrCtrl+O", click: () => send("app:pick-workspace-ui") },
+        ...(process.platform === "darwin" ? [] : [{ type: "separator" }, { role: "quit" }]),
+      ],
+    },
+    {
+      label: "Edit",
+      submenu: [
+        { role: "undo" }, { role: "redo" }, { type: "separator" },
+        { role: "cut" }, { role: "copy" }, { role: "paste" }, { role: "selectAll" },
+      ],
+    },
+    {
+      label: "Navigate",
+      submenu: [
+        { label: "Back", accelerator: "CmdOrCtrl+[", click: () => { if (view && view.webContents.canGoBack()) view.webContents.goBack(); } },
+        { label: "Forward", accelerator: "CmdOrCtrl+]", click: () => { if (view && view.webContents.canGoForward()) view.webContents.goForward(); } },
+        { label: "Reload AI Chat", accelerator: "CmdOrCtrl+R", click: () => { if (view) view.webContents.reload(); } },
+        { label: "Reload Preview Browser", accelerator: "CmdOrCtrl+Shift+R", click: () => { const pv = previewViews.get(activeSidebarTabId); if (pv) pv.webContents.reload(); } },
+        { type: "separator" },
+        { label: "Claude", click: () => navTo("https://claude.ai/") },
+        { label: "ChatGPT", click: () => navTo("https://chatgpt.com/") },
+        { label: "Gemini", click: () => navTo("https://gemini.google.com/") },
+        { label: "DeepSeek", click: () => navTo("https://chat.deepseek.com/") },
+        { label: "Grok", click: () => navTo("https://grok.com/") },
+        { label: "Qwen", click: () => navTo("https://chat.qwen.ai/") },
+        { label: "Kimi", click: () => navTo("https://kimi.ai/") },
+      ],
+    },
+    {
+      label: "View",
+      submenu: [
+        { label: "Toggle Sidebar", accelerator: "CmdOrCtrl+B", click: () => send("app:toggle-sidebar-ui") },
+        { label: "Files Tab", accelerator: "CmdOrCtrl+1", click: () => send("app:open-sidebar-tab", "files") },
+        { label: "Terminal Tab", accelerator: "CmdOrCtrl+J", click: () => send("app:open-sidebar-tab", "terminal") },
+        { label: "Browser Tab", accelerator: "CmdOrCtrl+3", click: () => send("app:open-sidebar-tab", "browser") },
+        { type: "separator" },
+        { label: "History", accelerator: "CmdOrCtrl+Y", click: () => send("app:toggle-history") },
+        { label: "Settings", accelerator: "CmdOrCtrl+,", click: () => send("app:toggle-settings") },
+        { type: "separator" },
+        { role: "toggleDevTools" },
+      ],
+    },
+  ];
+  Menu.setApplicationMenu(Menu.buildFromTemplate(template));
+}
+
 app.whenReady().then(() => {
+  buildAppMenu();
   createWindow();
   core.start(mcpConfig()).then(broadcastStatus);
 });
 
-app.on("before-quit", () => { core.stop(); });
+app.on("before-quit", () => {
+  for (const proc of termProcs.values()) {
+    if (proc && !proc.killed) { try { proc.kill("SIGINT"); } catch {} }
+  }
+  termProcs.clear();
+  core.stop();
+});
 app.on("window-all-closed", () => app.quit());
