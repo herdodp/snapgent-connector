@@ -16,11 +16,30 @@
   "build": {
     "appId": "com.snapgent.app",
     "productName": "Snapgent",
-    "files": ["src/**/*", "extension/**/*", "package.json"],
-    "extraResources": [
-      { "from": "bin", "to": "bin", "filter": ["vscode_mcp.exe"] }
+    "files": [
+      "src/**/*",
+      "extension/**/*",
+      "package.json"
     ],
-    "win": { "target": "nsis" },
-    "nsis": { "oneClick": false, "allowToChangeInstallationDirectory": true }
+    "extraResources": [
+      {
+        "from": "bin",
+        "to": "bin",
+        "filter": [
+          "vscode_mcp.exe"
+        ]
+      }
+    ],
+    "win": {
+      "target": "nsis"
+    },
+    "nsis": {
+      "oneClick": false,
+      "allowToChangeInstallationDirectory": true
+    }
+  },
+  "dependencies": {
+    "@xterm/addon-fit": "^0.11.0",
+    "@xterm/xterm": "^6.0.0"
   }
 }
