@@ -2744,6 +2744,7 @@
   // composer then, and a second send would fight it).
   function remindAvailable() {
     return !!(A.started && !A.starting && !A.running && !A.staleExtension &&
+      !P.isGenerating() &&
       A.bridge && A.bridge.connected && ui.isBridgeOk() && selectedTargetId !== "none");
   }
 
@@ -2754,8 +2755,6 @@
   async function sendManualReminder() {
     if (!remindAvailable() || A.reminding) return;
     A.reminding = true;
-    A.userStopped = false;
-    A.stop = false;
     ui.updateStartGate(); // paint "Reminding…" before the first await
     P.setInputLock(true);
     ui.inputCover(true);
@@ -2771,6 +2770,11 @@
         ui.toast(`${P.displayName} composer not ready.`);
         return;
       }
+      const draft = String((P.editorText && P.editorText()) || "").trim();
+      if (draft) {
+        ui.toast("Composer is not empty - clear your draft before sending a reminder.");
+        return;
+      }
       const reminderText = sysNoteRider(MANUAL_RESEND_NOTE);
       const cap = P.sendCharBudget || Infinity;
       if (reminderText.length > cap) {
@@ -2780,6 +2784,8 @@
         ui.toast(`Reminder does not fit (${reminderText.length}/${cap} chars). Shorten the custom prompt or turn some skills off, then retry.`);
         return;
       }
+      A.userStopped = false;
+      A.stop = false;
       // abortOnSendFailure makes submitAndGetBase return null when it could not
       // prove the message went out (composer never cleared / no new turn /
       // generation never started), which is exactly the check this needs.

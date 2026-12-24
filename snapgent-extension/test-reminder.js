@@ -12,8 +12,8 @@ const path = require("path");
 const vm = require("vm");
 
 const dir = __dirname;
-const src = fs.readFileSync(path.join(dir, "core", "main.js"), "utf8");
-const css = fs.readFileSync(path.join(dir, "overlay.css"), "utf8");
+const src = fs.readFileSync(path.join(dir, "core", "main.js"), "utf8").replace(/\r\n?/g, "\n");
+const css = fs.readFileSync(path.join(dir, "overlay.css"), "utf8").replace(/\r\n?/g, "\n");
 
 let pass = 0, fail = 0;
 function ok(name, cond, detail) {
@@ -93,6 +93,8 @@ function harness(state) {
     sendResult: 7,
     cap: Infinity,
     prompt: "OPERATING RULES",
+    generating: false,
+    draft: "",
   }, state);
   const A = {
     started: true, starting: false, running: false, staleExtension: false,
@@ -122,6 +124,8 @@ function harness(state) {
       displayName: "ChatGPT",
       ensureComposerReady: async () => ({ ready: true }),
       get sendCharBudget() { return s.cap; },
+      isGenerating: () => s.generating,
+      editorText: () => s.draft,
     },
   };
   vm.createContext(ctx);
@@ -137,6 +141,9 @@ async function main() {
     A.running = true;
     ok("not available while the loop is running", ctx.remindAvailable() === false);
     A.running = false;
+    s.generating = true;
+    ok("not available while the model is generating", ctx.remindAvailable() === false);
+    s.generating = false;
     s.bridgeOk = false;
     ok("not available while the bridge probe is failing", ctx.remindAvailable() === false);
     s.bridgeOk = true;
@@ -193,6 +200,23 @@ async function main() {
     const { ctx, A, s } = harness({ bridgeOk: false });
     await ctx.sendManualReminder();
     ok("no send when the bridge is not usable", s.submits.length === 0 && s.resets === 0);
+  }
+
+  // ── 8. Guards: generating and non-empty composer ─────────────────────────
+  {
+    const { ctx, A, s } = harness({ generating: true });
+    await ctx.sendManualReminder();
+    ok("no send while the model is generating",
+      s.submits.length === 0 && A.userStopped === true && A.stop === true);
+  }
+  {
+    const { ctx, A, s } = harness({ draft: "my unsent message" });
+    await ctx.sendManualReminder();
+    ok("a non-empty composer blocks the reminder",
+      s.submits.length === 0 && s.resets === 0 && A.userStopped === true && A.stop === true);
+    ok("a non-empty composer explains why",
+      s.toasts.some((t) => /composer is not empty/i.test(t)),
+      `toasts: ${JSON.stringify(s.toasts)}`);
   }
 
   console.log(`\n${pass} passed, ${fail} failed`);
